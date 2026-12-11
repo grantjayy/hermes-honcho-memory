@@ -1,0 +1,3 @@
+# FORK-FILE honcho
+honcho-ai==2.2.0
+httpx>=0.28.0,<1

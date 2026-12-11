@@ -1,0 +1,69 @@
+# Hermes Honcho Memory reference
+
+## Identity and credentials
+
+A profile name from `agent_identity` selects the Honcho session. The default lane name is `default`.
+The resolved profile home and name seed the derived peer IDs. Moving a profile can change those IDs.
+Set explicit peer IDs to retain access to the same peers. The plugin does not migrate identities or history.
+
+The provider uses the selected profile’s secret scope. If a scope exists but lacks `HONCHO_API_KEY`, the provider does not borrow a key from the process.
+Use the current `hermes-honcho-memory` settings block. If you still use the plugin’s earlier settings key, move its values to this block.
+Both timeout settings must be finite and positive. The base URL cannot be blank. The plugin does not use `HONCHO_URL`.
+
+## Automatic recall
+
+One recall block has an 8,000-character limit, including the receipt. Reserved space is 2,500 characters for recent activity, 3,500 for facts, and 1,500 for observations.
+Recent activity omits the current thread. It keeps up to 1,000 characters per user message and 400 per assistant reply.
+Honcho session context supplies dated messages and profile facts. Peer context supplies ranked observations, excluding duplicates from the facts section.
+The provider does not inject the peer card. Use `honcho_profile` to read it.
+
+The provider checks the shared retrieval query against the turn, session, and original message. A missing or rejected expansion uses the original text.
+Each source admits at most one outstanding request. A generation change rejects late results from the previous turn.
+The receipt distinguishes source failure from budget trimming. The four source states are `ready`, `empty`, `failed`, and `timed_out`.
+
+## Writes and tools
+
+The provider does not create peers or sessions during initialization or recall. A completed write can create them in the profile lane.
+Messages above 25,000 characters split into consecutive parts without changing the text.
+A recognized gateway envelope skips the entire turn, including the reply. A quoted marker elsewhere does not count as an envelope.
+
+With author peers enabled, each human sender gets a separate peer. The sender identity is captured before queuing a write.
+The assistant does not invite Honcho to extract facts about itself. A failed bot join refuses the write.
+Session switches, resets, and shutdown invalidate pending work. The provider cannot retract a request it already sent.
+
+Explicit tools do not share the automatic recall budget. Reasoning does not override the server’s model or output token limit.
+Conclusion deletion checks the observer and target before sending the delete request. That check and deletion are not a single server operation.
+
+## Attribution
+
+This extension builds on the [Hermes Agent](https://github.com/NousResearch/hermes-agent) memory provider interface from Nous Research.
+
+## Running the tests
+
+Use a Hermes Agent Oren checkout with the shared retrieval query API, Python 3.14, and `uv` on your path.
+The test command uses Bash. Keep the checkouts outside your live Hermes home.
+The tests use native provider discovery and dispatch with Honcho service fixtures. They do not verify inference quality on a live server.
+
+From the plugin checkout, set `PLUGIN="$PWD"`. Set `HOST` to the absolute path of your Hermes Agent Oren checkout. Start a disposable Bash shell for the setup and test commands. Then run:
+
+```bash
+set -e
+WORK=$(mktemp -d)
+trap 'rm -rf -- "$WORK"' EXIT
+mkdir -p "$WORK/home/tools/bin" "$WORK/userhome" "$WORK/tmp" "$WORK/cache"
+PY=$(command -v python3.14)
+ln -s "$(command -v uv)" "$WORK/home/tools/bin/uv"
+cd "$HOST"
+export HOME="$WORK/userhome" HERMES_HOME="$WORK/home"
+export HERMES_RUNTIME_DIR="$WORK/home/tools" TMPDIR="$WORK/tmp"
+export PYTHONDONTWRITEBYTECODE=1
+"$PY" -B -m pm.build_env --source "$HOST" --export-requirements "$WORK/host-export.txt" \
+  --extra all --extra discord --cache "$WORK/cache"
+cat "$WORK/host-export.txt" "$PLUGIN/requirements.txt" "$PLUGIN/tests/requirements-test.txt" \
+  > "$WORK/requirements.txt"
+"$PY" -B -m pm.build_env --requirements "$WORK/requirements.txt" \
+  --lock "$HOST/uv.lock" --out "$WORK/test-venv" --python "$PY" --cache "$WORK/cache"
+```
+
+Run the [README test command](../README.md#tests) next. The runner should report the isolated `HERMES_PYTHON` path.
+Read the test counts before exiting the shell. On exit, the trap removes the temporary files.

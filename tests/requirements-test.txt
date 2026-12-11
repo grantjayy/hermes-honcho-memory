@@ -1,0 +1,19 @@
+# Test-only requirements for the local gate; never runtime dependencies.
+# Build input, in this order: the host's exported requirements, ../requirements.txt, this file (see README).
+# The host export must include the discord extra for the gateway routing test.
+# These pins cover test dependencies that the host export omits.
+debugpy==1.8.22
+pytest==9.1.1
+pytest-asyncio==1.4.0
+mcp==2.3.0
+httpx2==2.15.1
+starlette==1.9.0
+ty==0.0.89
+ruff==0.15.22
+setuptools==83.0.0
+distlib==0.4.4; sys_platform == 'win32'
+anthropic==0.125.0
+# Packages those groups pull in that the export omits; versions from the host uv.lock.
+docstring-parser==0.18.0
+iniconfig==2.3.1
+pluggy==1.7.0

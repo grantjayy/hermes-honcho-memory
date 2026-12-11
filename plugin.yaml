@@ -1,0 +1,8 @@
+# FORK-FILE honcho
+name: hermes-honcho-memory
+version: 1.0.0
+description: Profile-scoped Honcho memory provider
+kind: standalone
+python_dependencies:
+  - honcho-ai==2.2.0
+  - httpx>=0.28.0,<1
