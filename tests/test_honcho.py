@@ -503,6 +503,30 @@ def test_existing_peer_configuration(installed: tuple[Agent, Wire]) -> None:
     assert result["receipt"]["target"] == "alice"
 
 
+@pytest.mark.parametrize(
+    ("user_id", "suffix"), [("uid:1001", "uid-1001"), ("Alice_01-x", "Alice_01-x")]
+)
+def test_derived_user_peer_uses_valid_characters(
+    installed: tuple[Agent, Wire], user_id: str, suffix: str
+) -> None:
+    agent, wire = installed
+    assert agent._memory_manager is not None
+    agent._memory_manager.shutdown_all()
+    agent._user_id = user_id
+    _init_memory(agent, {"memory": {"provider": "hermes-honcho-memory"}}, False, "cli")
+    provider = agent._memory_manager.get_provider("hermes-honcho-memory")
+    assert provider is not None
+    provider.sync_turn("hello", "answer", session_id="conversation")
+    writes = [body for method, url, body in wire.calls if method == "POST" and url.endswith("/messages")]
+    prefix = hashlib.sha256(
+        json.dumps([os.environ["HERMES_HOME"], "profile-one"]).encode()
+    ).hexdigest()
+    assert [row["peer_id"] for row in writes[-1]["messages"]] == [
+        prefix + "-" + suffix,
+        prefix + "-ai",
+    ]
+
+
 @pytest.mark.parametrize("observe_others", [True, False])
 @pytest.mark.parametrize("identical", [True, False])
 @pytest.mark.parametrize("unauthorized", [True, False])
@@ -800,7 +824,8 @@ def test_dated_summary_ranking_and_missing_peer(installed: tuple[Agent, Wire], m
     assert "OLD summary" not in recalled
     assert recalled.index("FIRST ranked fact") < recalled.index("SECOND ranked fact")
     assert "foreign card must stay out" not in recalled
-    assert receipt["sections"]["peer"]["source_status"] == ("failed" if missing else "ready")
+    # A new workspace has no peer before the first write, so a 404 means no evidence yet.
+    assert receipt["sections"]["peer"]["source_status"] == ("empty" if missing else "ready")
     assert len(recalled) <= 18000
 
 
