@@ -157,6 +157,11 @@ class Recall:
             return (Source(content, "ready" if content else "empty"),)
         except httpx.TimeoutException:
             return (Source(status="timed_out"),)
+        except httpx.HTTPStatusError as error:
+            # A new workspace has no peer until the first write: no evidence, not a failure.
+            if error.response.status_code == 404:
+                return (Source(status="empty"),)
+            return (Source(status="failed"),)
         except Exception:
             return (Source(status="failed"),)
 

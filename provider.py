@@ -179,7 +179,14 @@ class HonchoMemoryProvider(MemoryProvider):
         prefix = hashlib.sha256(
             json.dumps([profile_home, profile]).encode()
         ).hexdigest()
-        user = text(kwargs.get("user_id", "user"), "user_id") or "user"
+        # Honcho peer names must match ^[a-zA-Z0-9_-]+$, and the local CLI passes IDs
+        # such as "uid:1001". Valid IDs pass through unchanged, so existing peers keep
+        # their names.
+        user = re.sub(
+            r"[^A-Za-z0-9_-]",
+            "-",
+            text(kwargs.get("user_id", "user"), "user_id") or "user",
+        )
         identity = Identity(
             session_id,
             text(
