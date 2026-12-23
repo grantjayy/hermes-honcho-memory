@@ -249,6 +249,7 @@ class Agent:
         self.session_id = "conversation"
         self.enabled_toolsets = ["memory"]
         self.disabled_toolsets: list[str] = []
+        self.quiet_mode = False
         self.tools: list[dict[str, object]] = []
         self.valid_tool_names: set[str] = set()
         self._session_db = None
@@ -489,6 +490,9 @@ def test_existing_peer_configuration(installed: tuple[Agent, Wire]) -> None:
         config.write("  user_peer_id: alice\n  assistant_peer_id: hermes\n")
     assert agent._memory_manager is not None
     agent._memory_manager.shutdown_all()
+    # Rebuild the request surface before a provider is initialized again.
+    agent.tools.clear()
+    agent.valid_tool_names.clear()
     _init_memory(agent, {"memory": {"provider": "hermes-honcho-memory"}}, False, "cli")
     before = len(wire.calls)
     recalled = _memory_turn_start_and_prefetch(agent, "existing historical peer evidence")
@@ -1187,6 +1191,9 @@ def test_endpoint_validation_precedes_resources(
         )
         assert agent._memory_manager is not None
         agent._memory_manager.shutdown_all()
+        # Rebuild the request surface before a provider is initialized again.
+        agent.tools.clear()
+        agent.valid_tool_names.clear()
         _init_memory(agent, {"memory": {"provider": "hermes-honcho-memory"}}, False, "cli")
         before = len(wire.calls)
         assert dispatch(agent, "honcho_profile", {}, False)["status"] == "success"
