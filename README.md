@@ -9,7 +9,7 @@ Compared with the [Honcho plugin for Hermes](https://github.com/NousResearch/her
 - Automatic recall makes no dialectic call, which means no model tokens are spent generating a memory answer on each turn.
 - Each turn gets one size-limited block: recent activity from other profile threads, facts matching the query, and observations across the user peer’s history.
 - A completeness receipt is a status record. It shows which sources returned data, came back empty, failed, timed out, or were trimmed.
-- Each Hermes profile has its own memory lane. Writes skip scheduled cron runs, Kanban workers, and automated gateway notices.
+- Each Hermes profile has its own memory lane. Writes skip scheduled cron runs, Kanban workers, one-shot and tool sessions, prompts sent by another agent, and automated gateway notices.
 - Explicit tools such as `honcho_reasoning`, `honcho_search`, `honcho_profile`, `honcho_context`, and `honcho_conclude` remain available.
 
 ## Requirements

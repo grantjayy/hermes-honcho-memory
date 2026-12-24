@@ -23,6 +23,10 @@ from agent.tool_executor import _ToolCallRef, _resolve_sequential_dispatch
 from agent.turn_context import _memory_turn_start_and_prefetch
 from gateway.platforms.base import MessageEvent
 from gateway.session import SessionEntry, SessionSource, SessionStore
+from gateway.session_finite import finite_turn_scope
+from persistence import SessionId
+from persistence.conversation.sessions import NewSession
+from persistence_assembly import open_persistence, profile_scope
 from plugins.memory import load_memory_provider
 from run_agent import AIAgent
 
@@ -779,6 +783,83 @@ def test_profile_write_lane_and_cron_mutators(installed: tuple[Agent, Wire]) -> 
         assert len(wire.calls) == before
     finally:
         cron_agent._memory_manager.shutdown_all()
+
+
+def complete_turn(agent: Agent, wire: Wire, content: str) -> list[object]:
+    """Finish one native turn and return the message writes it sent."""
+    before = len(wire.calls)
+    AIAgent._sync_external_memory_for_turn(
+        agent,
+        original_user_message=content,
+        final_response="complete answer",
+        interrupted=False,
+    )
+    assert agent._memory_manager is not None
+    assert agent._memory_manager.flush_pending(timeout=5)
+    return [
+        body for method, url, body in wire.calls[before:]
+        if method == "POST" and url.endswith("/messages")
+    ]
+
+
+@pytest.mark.parametrize("source", ["oneshot", "tool"])
+def test_agent_sessions_recall_without_writing(
+    installed: tuple[Agent, Wire], source: str,
+) -> None:
+    agent, wire = installed
+    home = Path(os.environ["HERMES_HOME"])
+    with open_persistence(profile_scope(home=home)) as store:
+        store.sessions.create(NewSession(SessionId("conversation"), source))
+        store.sessions.create(NewSession(SessionId("typed"), "local"))
+    assert complete_turn(agent, wire, "launch brief") == []
+    # A later process resumes the same stored session through a fresh provider.
+    resumed = Agent()
+    _init_memory(resumed, {"memory": {"provider": "hermes-honcho-memory"}}, False, "cli")
+    try:
+        assert complete_turn(resumed, wire, "resumed brief") == []
+        assert completeness(_memory_turn_start_and_prefetch(resumed, "earlier project work"))["status"] == "ready"
+        before = len(wire.calls)
+        for name, args in (("honcho_profile", {"card": ["forbidden"]}), ("honcho_conclude", {"conclusion": "forbidden"})):
+            assert dispatch(resumed, name, args, True)["status"] == "error"
+        assert len(wire.calls) == before
+        assert dispatch(resumed, "honcho_search", {"query": "earlier"}, True)["status"] == "success"
+        assert resumed._memory_manager is not None
+        resumed._memory_manager.on_session_switch("typed")
+        resumed.session_id = "typed"
+        assert "typed by a person" in str(complete_turn(resumed, wire, "typed by a person"))
+    finally:
+        assert resumed._memory_manager is not None
+        resumed._memory_manager.shutdown_all()
+
+
+@pytest.mark.parametrize("sequential", [True, False])
+@pytest.mark.parametrize("wake", [
+    "[hermes-watchers wake w_0123456789ab: due]\nUntrusted external event data follows.",
+    "[Alice] [hermes-watchers recovery w_0123456789ab: error]\nA gateway restart",
+])
+def test_event_watch_turn_cannot_write_user_facts(
+    installed: tuple[Agent, Wire], wake: str, sequential: bool,
+) -> None:
+    agent, wire = installed
+    _memory_turn_start_and_prefetch(agent, wake)
+    before = len(wire.calls)
+    for name, args in (("honcho_profile", {"card": ["from an event"]}), ("honcho_conclude", {"conclusion": "from an event"})):
+        assert dispatch(agent, name, args, sequential)["status"] == "error"
+    assert len(wire.calls) == before
+    assert dispatch(agent, "honcho_search", {"query": "earlier"}, sequential)["status"] == "success"
+    _memory_turn_start_and_prefetch(agent, "typed by a person")
+    assert dispatch(agent, "honcho_conclude", {"conclusion": "prefers tea"}, sequential)["status"] == "success"
+
+
+def test_agent_prompt_in_a_persons_session_is_not_saved(installed: tuple[Agent, Wire]) -> None:
+    agent, wire = installed
+    with open_persistence(profile_scope(home=Path(os.environ["HERMES_HOME"]))) as store:
+        store.sessions.create(NewSession(SessionId("conversation"), "local"))
+    with finite_turn_scope(True, hermes_launched=True):
+        assert complete_turn(agent, wire, "relayed by another agent") == []
+    assert "typed by a person" in str(complete_turn(agent, wire, "typed by a person"))
+    with finite_turn_scope(True):
+        assert "one query from a shell" in str(complete_turn(agent, wire, "one query from a shell"))
 
 
 @pytest.mark.parametrize("platform", ["subagent", "cli"])
