@@ -311,6 +311,9 @@ def test_invalid_config_is_rejected(modules):
         "A background subagent you dispatched earlier has finished.",
         "[hermes-notifications] New example issue: [Auto] checkout 504",
         "[hermes-notifications] Controller update for this run: reread the skill",
+        "[hermes-watchers wake w_0123456789ab: due]\nUntrusted external event data follows.",
+        "[Alice] [hermes-watchers wake w_0123456789ab: event]\nUntrusted external",
+        "[hermes-watchers recovery w_0123456789ab: error]\nA gateway restart",
     ],
 )
 def test_system_notice_turn_is_not_saved(provider, content):
@@ -331,6 +334,8 @@ def test_system_notice_turn_is_not_saved(provider, content):
         "\n[PRIOR CONTEXT] means what in this log?",
         "[PRIOR CONTEXT \u2014 what does this heading mean?]",
         "[CONTEXT COMPACTION] what does this marker do?",
+        "[Alice] Why did [hermes-watchers wake w_0123456789ab: due] fire twice?",
+        "[hermes-watchers] is the plugin installed?",
     ],
 )
 def test_typed_messages_are_still_saved(provider, content):

@@ -27,6 +27,9 @@ The provider does not create peers or sessions during initialization or recall. 
 Messages above 25,000 characters split into consecutive parts without changing the text.
 A recognized gateway envelope skips the entire turn, including the reply. A quoted marker elsewhere does not count as an envelope.
 
+Sessions stored with the source `oneshot` or `tool` can recall but never write, because a program writes their prompts. This includes `hermes chat -q` and `hermes -z`, and it still applies when someone resumes the session.
+A prompt that one Hermes turn submits to another session also writes nothing. Later messages from a person in that session are saved.
+
 With author peers enabled, each human sender gets a separate peer. The sender identity is captured before queuing a write.
 The assistant does not invite Honcho to extract facts about itself. A failed bot join refuses the write.
 Session switches, resets, and shutdown invalidate pending work. The provider cannot retract a request it already sent.
