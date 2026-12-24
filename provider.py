@@ -177,6 +177,8 @@ class HonchoMemoryProvider(MemoryProvider):
         self._author: Author | None = None
         self._author_peers: dict[str, str] = {}
         self._query = ""
+        # Kept apart from _query, which compression clears in the middle of a turn.
+        self._watch_turn = False
         self._identity: Identity | None = None
         self._home: Path | None = None
         self._client: Honcho | None = None
@@ -315,6 +317,7 @@ class HonchoMemoryProvider(MemoryProvider):
         with self._lock:
             self._generation += 1
             self._turn, self._query = turn_number, message
+            self._watch_turn = bool(_WATCH_WAKE.match(message))
             self._author = self._normalize_author(
                 kwargs.get("author_id"),
                 kwargs.get("author_name"),
@@ -363,6 +366,7 @@ class HonchoMemoryProvider(MemoryProvider):
             self._query = ""
             if reset:
                 self._author = None
+                self._watch_turn = False
             self._turn = 0
 
     def _snapshot(
@@ -493,7 +497,7 @@ class HonchoMemoryProvider(MemoryProvider):
                 raise ValueError("query must not be blank")
             op = self._snapshot(query, tool=True)
             with self._lock:
-                watch_turn = bool(_WATCH_WAKE.match(self._query))
+                watch_turn = self._watch_turn
             mutating = (tool_name == "honcho_profile" and bool(args.get("card"))) or (
                 tool_name == "honcho_conclude" and not args.get("list", False)
             )

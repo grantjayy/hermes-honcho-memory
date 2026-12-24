@@ -847,6 +847,17 @@ def test_event_watch_turn_cannot_write_user_facts(
         assert dispatch(agent, name, args, sequential)["status"] == "error"
     assert len(wire.calls) == before
     assert dispatch(agent, "honcho_search", {"query": "earlier"}, sequential)["status"] == "success"
+    # Compression in the middle of the turn, in place and then into a new session ID.
+    assert agent._memory_manager is not None
+    for session_id in (agent.session_id, "compressed"):
+        agent._memory_manager.on_session_switch(
+            session_id, parent_session_id=agent.session_id, reason="compression"
+        )
+        agent.session_id = session_id
+        before = len(wire.calls)
+        for name, args in (("honcho_profile", {"card": ["from an event"]}), ("honcho_conclude", {"conclusion": "from an event"}), ("honcho_conclude", {"delete_id": "listed"})):
+            assert dispatch(agent, name, args, sequential)["status"] == "error"
+        assert len(wire.calls) == before
     _memory_turn_start_and_prefetch(agent, "typed by a person")
     assert dispatch(agent, "honcho_conclude", {"conclusion": "prefers tea"}, sequential)["status"] == "success"
 
