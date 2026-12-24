@@ -832,6 +832,25 @@ def test_agent_sessions_recall_without_writing(
         resumed._memory_manager.shutdown_all()
 
 
+@pytest.mark.parametrize("sequential", [True, False])
+@pytest.mark.parametrize("wake", [
+    "[hermes-watchers wake w_0123456789ab: due]\nUntrusted external event data follows.",
+    "[Alice] [hermes-watchers recovery w_0123456789ab: error]\nA gateway restart",
+])
+def test_event_watch_turn_cannot_write_user_facts(
+    installed: tuple[Agent, Wire], wake: str, sequential: bool,
+) -> None:
+    agent, wire = installed
+    _memory_turn_start_and_prefetch(agent, wake)
+    before = len(wire.calls)
+    for name, args in (("honcho_profile", {"card": ["from an event"]}), ("honcho_conclude", {"conclusion": "from an event"})):
+        assert dispatch(agent, name, args, sequential)["status"] == "error"
+    assert len(wire.calls) == before
+    assert dispatch(agent, "honcho_search", {"query": "earlier"}, sequential)["status"] == "success"
+    _memory_turn_start_and_prefetch(agent, "typed by a person")
+    assert dispatch(agent, "honcho_conclude", {"conclusion": "prefers tea"}, sequential)["status"] == "success"
+
+
 def test_agent_prompt_in_a_persons_session_is_not_saved(installed: tuple[Agent, Wire]) -> None:
     agent, wire = installed
     with open_persistence(profile_scope(home=Path(os.environ["HERMES_HOME"]))) as store:
