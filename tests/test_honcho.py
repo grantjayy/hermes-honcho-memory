@@ -2252,3 +2252,41 @@ def test_recall_block_is_bounded_and_keeps_its_receipt(
         assert receipt["sections"][key]["truncated"] is True
 
 
+def test_oversized_facts_keep_the_newest(
+    installed: tuple[Agent, Wire], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Honcho lists facts oldest first within each level; the cut must drop the oldest."""
+    agent, wire = installed
+    original = wire.send
+    days = [f"2026-{month:02d}-{day:02d}" for month in (1, 2, 3, 4) for day in range(1, 29)]
+
+    def listing(name: str) -> str:
+        explicit = "\n".join(f"[{day} 10:00:00] {name} fact from {day} {'x' * 60}" for day in days)
+        return (
+            f"## Explicit Observations\n\n{explicit}\n\n## Deductive Observations\n\n"
+            f"[2026-05-01 10:00:00] {name} conclusion\n   Premises:\n   - {name} premise\n"
+        )
+
+    def respond(transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/context"):
+            wire.calls.append((request.method, str(request.url), None))
+            if "/sessions/" in request.url.path:
+                return httpx.Response(200, json={
+                    "id": "profile-one", "messages": [], "peer_representation": listing("project"),
+                })
+            return httpx.Response(200, json={
+                "peer_id": "alice", "target_id": "alice", "representation": listing("peer"),
+            })
+        return original(transport, request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    recalled = _memory_turn_start_and_prefetch(agent, "current project and peer constraints")
+    assert len(recalled) <= 8000
+    for name in ("project", "peer"):
+        conclusion = recalled.index(f"[2026-05-01 10:00:00] (deductive) {name} conclusion")
+        premise = recalled.index(f"   - {name} premise")
+        newest = recalled.index(f"{name} fact from 2026-04-28")
+        assert conclusion < premise < newest
+        assert f"{name} fact from 2026-01-01" not in recalled
+    receipt = completeness(recalled)
+    assert all(receipt["sections"][key]["truncated"] for key in ("facts", "peer"))

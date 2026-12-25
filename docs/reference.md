@@ -14,7 +14,7 @@ Both timeout settings must be finite and positive. The base URL cannot be blank.
 
 One recall block has an 8,000-character limit, including the receipt. Reserved space is 2,500 characters for recent activity, 3,500 for facts, and 1,500 for observations.
 Recent activity omits the current thread. It keeps up to 1,000 characters per user message and 400 per assistant reply.
-Honcho session context supplies dated messages and profile facts. Peer context supplies ranked observations, excluding duplicates from the facts section.
+Honcho session context supplies dated messages and profile facts. Peer context supplies ranked observations, excluding duplicates from the facts section. Both sections list facts newest first, so when a section is over its limit, the oldest facts are cut. A fact that Honcho inferred carries its level, such as `(deductive)`, after the date.
 The provider does not inject the peer card. Use `honcho_profile` to read it.
 
 The provider checks the shared retrieval query against the turn, session, and original message. A missing or rejected expansion uses the original text.
