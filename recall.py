@@ -2,6 +2,7 @@
 """Public HTTP reads avoid SDK get-or-create workspace initialization."""
 
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+import re
 import threading
 from urllib.parse import quote
 
@@ -30,6 +31,35 @@ def brief(content: str, reply: bool) -> tuple[str, bool]:
     if len(text) > limit:
         text = text[: limit - len(_MARK)].rstrip() + _MARK
     return text, text != content.strip()
+
+
+_LEVEL = re.compile(r"## (\w+) Observations")
+_FACT = re.compile(r"(\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\]) ")
+
+
+def newest_first(representation: str) -> str:
+    """Order dated facts newest first, because assembly keeps only the head of a section.
+
+    Honcho groups facts by level and lists each group oldest first, so the cut used to
+    drop the newest ones. Facts that are not explicit carry their level inline, since the
+    group headings no longer apply. Text in any other shape is returned unchanged.
+    """
+    facts: list[tuple[str, list[str]]] = []
+    level = ""
+    for line in representation.splitlines():
+        if heading := _LEVEL.fullmatch(line.strip()):
+            level = heading[1].lower()
+        elif fact := _FACT.match(line):
+            label = "" if level in ("", "explicit") else f"({level}) "
+            facts.append((fact[1], [f"{fact[0]}{label}{line[fact.end():]}"]))
+        elif not line.strip():
+            continue
+        elif facts:
+            facts[-1][1].append(line)
+        else:
+            return representation
+    facts.sort(key=lambda fact: fact[0], reverse=True)
+    return "\n".join(line for _, lines in facts for line in lines)
 
 
 def dedupe(peer: Source, facts: Source) -> Source:
@@ -122,7 +152,7 @@ class Recall:
                     )
                 )
             recent = "\n".join(value for _, value in sorted(entries, reverse=True))
-            facts = context.peer_representation or ""
+            facts = newest_first(context.peer_representation or "")
             return (
                 Source(recent, "ready" if recent else "empty", clipped),
                 Source(facts, "ready" if facts else "empty"),
@@ -153,7 +183,7 @@ class Recall:
             )
             # The peer card is not injected: it repeats the same identity facts on
             # every turn. The honcho_profile tool still reads it.
-            content = context.representation or ""
+            content = newest_first(context.representation or "")
             return (Source(content, "ready" if content else "empty"),)
         except httpx.TimeoutException:
             return (Source(status="timed_out"),)
