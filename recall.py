@@ -45,12 +45,15 @@ def dedupe(peer: Source, facts: Source) -> Source:
 
 class Recall:
     def __init__(self) -> None:
-        # One slot per independent source, no queued work behind late requests.
+        # One slot per independent source and one per early request, so a discarded early
+        # request never queues work behind it.
         self._pool = ThreadPoolExecutor(
-            max_workers=2, thread_name_prefix="honcho-recall"
+            max_workers=4, thread_name_prefix="honcho-recall"
         )
         self._lock = threading.Lock()
         self._pending: dict[str, Future[tuple[Source, ...]]] = {}
+        self._early: dict[str, Future[tuple[Source, ...]]] = {}
+        self._early_request: tuple[object, ...] | None = None
         self._closed = False
 
     @staticmethod
@@ -165,6 +168,46 @@ class Recall:
         except Exception:
             return (Source(status="failed"),)
 
+    def begin(
+        self,
+        config: Config,
+        lane: str,
+        conversation: str,
+        user: str,
+        observer: str,
+        query: str,
+        turn: object,
+    ) -> None:
+        """Start both reads now. Only a fetch for the same turn and inputs uses them."""
+        with self._lock:
+            outstanding = [*self._pending.values(), *self._early.values()]
+            if self._closed or any(not future.done() for future in outstanding):
+                return
+            self._early_request = (
+                config, lane, conversation, user, observer, query, turn,
+            )
+            self._early = {
+                "project": self._pool.submit(
+                    self._project, config, lane, conversation, user, observer, query
+                ),
+                "peer": self._pool.submit(self._peer, config, user, observer, query),
+            }
+
+    def _adopt(
+        self, request: tuple[object, ...]
+    ) -> dict[str, Future[tuple[Source, ...]]]:
+        """Return the early jobs for this request, or none. Callers hold the lock."""
+        matches, self._early_request = self._early_request == request, None
+        # A read that already failed gets the fresh attempt it would have had without begin().
+        if not matches or any(
+            future.done()
+            and any(source.status in ("failed", "timed_out") for source in future.result())
+            for future in self._early.values()
+        ):
+            return {}
+        jobs, self._early = self._early, {}
+        return jobs
+
     def fetch(
         self,
         config: Config,
@@ -174,6 +217,7 @@ class Recall:
         observer: str,
         query: str,
         timeout: float,
+        turn: object = None,
     ) -> tuple[Source, Source, Source]:
         with self._lock:
             self._pending = {
@@ -184,7 +228,10 @@ class Recall:
             if self._closed:
                 missing = Source(status="timed_out")
                 return missing, missing, missing
-            jobs: dict[str, Future[tuple[Source, ...]]] = {}
+            jobs = self._adopt(
+                (config, lane, conversation, user, observer, query, turn)
+            )
+            self._pending.update(jobs)
             if "project" not in self._pending:
                 jobs["project"] = self._pool.submit(
                     self._project, config, lane, conversation, user, observer, query

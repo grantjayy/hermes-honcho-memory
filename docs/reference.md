@@ -18,7 +18,8 @@ Honcho session context supplies dated messages and profile facts. Peer context s
 The provider does not inject the peer card. Use `honcho_profile` to read it.
 
 The provider checks the shared retrieval query against the turn, session, and original message. A missing or rejected expansion uses the original text.
-Each source admits at most one outstanding request. A generation change rejects late results from the previous turn.
+A host that has the shared query early can call `begin_recall` to start the reads while it does other work. Recall uses them only for the same turn, query and peers. Otherwise, or if an early read already failed, it reads again. With author peers enabled, recall never starts early.
+Each source admits at most one outstanding request, plus one early request. A generation change rejects late results from the previous turn.
 The receipt distinguishes source failure from budget trimming. The four source states are `ready`, `empty`, `failed`, and `timed_out`.
 
 ## Writes and tools

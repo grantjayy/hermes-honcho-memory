@@ -1478,6 +1478,107 @@ def test_retrieval_query_is_validated_and_drives_recall(
     assert stale["query_source"] == "expansion_absent"
 
 
+def shared_query(turn: int, original: str) -> object:
+    from agent.retrieval_query import RetrievalQuery
+
+    return RetrievalQuery(
+        "conversation", f"turn-{turn}", turn, original, "resolved " + original, "expanded"
+    )
+
+
+def test_early_recall_gives_the_same_memory_with_one_read(
+    installed: tuple[Agent, Wire], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, wire = installed
+    provider = agent._memory_manager.get_provider("hermes-honcho-memory")
+    shared = shared_query(1, "plan the release")
+    serial = _memory_turn_start_and_prefetch(agent, "plan the release", retrieval_query=shared)
+    assert "standing representation" in serial
+    both_started = threading.Barrier(3)
+    release = threading.Event()
+    original = wire.send
+
+    def held(transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/context"):
+            both_started.wait(5)
+            assert release.wait(5)
+        return original(transport, request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", held)
+    before = len(wire.calls)
+    provider.begin_recall(shared)
+    both_started.wait(5)  # both reads run before the host asks for memory
+    release.set()
+    early = _memory_turn_start_and_prefetch(agent, "plan the release", retrieval_query=shared)
+    assert early == serial
+    assert recall_queries(wire.calls[before:]) == ["resolved plan the release"] * 2
+
+
+@pytest.mark.parametrize("change", ["turn", "rejected", "absent"])
+def test_unmatched_early_recall_is_never_shown(
+    installed: tuple[Agent, Wire], monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    agent, wire = installed
+    provider = agent._memory_manager.get_provider("hermes-honcho-memory")
+    message = "plan the release"
+    current = {
+        "turn": shared_query(1, message),
+        "rejected": shared_query(2, message),
+        "absent": None,
+    }[change]
+    expected = _memory_turn_start_and_prefetch(agent, message, retrieval_query=current)
+    stale = shared_query(9, message)
+    started, release = threading.Barrier(3), threading.Event()
+    original = wire.send
+    held = 2
+
+    def delayed(transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        nonlocal held
+        if request.url.path.endswith("/context") and held:
+            held -= 1
+            started.wait(5)
+            assert release.wait(5)
+            return httpx.Response(500, json={"message": "stale"})
+        return original(transport, request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", delayed)
+    provider.begin_recall(stale)
+    started.wait(5)
+    try:
+        # The stale reads are still outstanding and must not take this turn's slots.
+        assert _memory_turn_start_and_prefetch(agent, message, retrieval_query=current) == expected
+    finally:
+        release.set()
+
+
+def test_failed_early_recall_is_read_again(installed: tuple[Agent, Wire]) -> None:
+    agent, wire = installed
+    provider = agent._memory_manager.get_provider("hermes-honcho-memory")
+    shared = shared_query(1, "plan the release")
+    expected = _memory_turn_start_and_prefetch(agent, "plan the release", retrieval_query=shared)
+    wire.fail = True
+    provider.begin_recall(shared)
+    for future in provider._recall._early.values():
+        future.result(5)
+    wire.fail = False
+    assert _memory_turn_start_and_prefetch(agent, "plan the release", retrieval_query=shared) == expected
+
+
+def test_early_recall_waits_for_the_sender_when_authors_have_peers(
+    installed: tuple[Agent, Wire],
+) -> None:
+    from dataclasses import replace
+
+    agent, wire = installed
+    provider = agent._memory_manager.get_provider("hermes-honcho-memory")
+    provider._config = replace(provider._config, author_peers=True)
+    before = len(wire.calls)
+    provider.begin_recall(shared_query(1, "plan the release"))
+    for future in provider._recall._early.values():
+        future.result(5)
+    assert wire.calls[before:] == []
+
+
 def test_history_scope_and_obsolete_work(
     installed: tuple[Agent, Wire], monkeypatch: pytest.MonkeyPatch
 ) -> None:

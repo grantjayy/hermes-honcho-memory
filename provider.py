@@ -711,6 +711,37 @@ class HonchoMemoryProvider(MemoryProvider):
             omitted=None,
         )
 
+    def begin_recall(self, shared: object) -> None:
+        """Start this turn's recall while the host runs its other lookups.
+
+        ``prefetch`` still validates the turn and decides what the model sees. It uses these
+        reads only for the same shared query and the same peers.
+        """
+        from agent.retrieval_query import RetrievalQuery
+
+        if not isinstance(shared, RetrievalQuery):
+            return
+        with self._lock:
+            config, identity = self._config, self._identity
+            if (
+                self._closed
+                or config is None
+                or identity is None
+                or shared.session_id != identity.session
+                # The sender picks the peer, and the host names the sender in on_turn_start.
+                or config.author_peers
+            ):
+                return
+        self._recall.begin(
+            config,
+            identity.profile,
+            identity.conversation,
+            identity.user,
+            identity.ai,
+            shared.query,
+            shared,
+        )
+
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         op: Operation | None = None
         caller_deadline = time.monotonic() + 8.0
@@ -720,6 +751,7 @@ class HonchoMemoryProvider(MemoryProvider):
             with self._lock:
                 retrieval = self._retrieval
             shaped_query = query
+            shared: object = None
             if retrieval is not None and retrieval[1] == op.generation:
                 value = retrieval[0]
                 if isinstance(value, str):
@@ -729,6 +761,7 @@ class HonchoMemoryProvider(MemoryProvider):
 
                     if isinstance(value, RetrievalQuery) and value.original == query:
                         shaped_query = value.query
+                        shared = value
                         shaping = "shared:" + value.diagnostic
             sources = self._recall.fetch(
                 op.config,
@@ -741,6 +774,7 @@ class HonchoMemoryProvider(MemoryProvider):
                 # measured 0.149s of caller/client/assembly overhead; a whole
                 # second reserves that observed overhead within its deadline.
                 min(op.config.timeout, 8.0 - 1.0),
+                shared,
             )
             # The fetch deadline labels unfinished sources, not completed ones.
             # Only an identity/generation boundary invalidates the whole result.
