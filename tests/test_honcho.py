@@ -1,6 +1,7 @@
 """Native discovery and both dispatch consumers against real SDK serialization."""
 
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import os
@@ -22,8 +23,10 @@ from agent.secret_scope import reset_secret_scope, set_secret_scope
 from agent.tool_executor import _ToolCallRef, _resolve_sequential_dispatch
 from agent.turn_context import _memory_turn_start_and_prefetch
 from gateway.platforms.base import MessageEvent
+from gateway.run_notifications import INTERNAL_NOTIFICATION_FOOTER, _mark_internal_notification
 from gateway.session import SessionEntry, SessionSource, SessionStore
 from gateway.session_finite import finite_turn_scope
+from gateway.session_queue_batch import _join
 from persistence import SessionId
 from persistence.conversation.sessions import NewSession
 from persistence_assembly import open_persistence, profile_scope
@@ -1718,6 +1721,25 @@ def test_search_falls_back_to_existing_peer_without_write(
     )
 
 
+def store(wire: Wire, created_at: str, author: str, *paragraphs: str) -> None:
+    """Add a message that a search from the peer alice can find."""
+    wire.corpus.append(
+        {
+            "peer_perspective": "alice",
+            "memory_scope": None,
+            "message": {
+                "id": f"message-{len(wire.corpus)}",
+                "content": "\n\n".join(paragraphs),
+                "peer_id": author,
+                "session_id": "other-profile",
+                "workspace_id": "hermes",
+                "created_at": created_at,
+                "token_count": 1,
+            },
+        }
+    )
+
+
 @pytest.mark.parametrize("sequential", [False, True])
 def test_search_passages_returns_the_matching_text(
     installed: tuple[Agent, Wire], sequential: bool
@@ -1736,29 +1758,14 @@ def test_search_passages_returns_the_matching_text(
     reconfigure(agent, "  user_peer_id: alice\n  search_passages: true\n")
     assert described() != whole_messages
 
-    def found(day: str, author: str, *paragraphs: str) -> dict[str, object]:
-        return {
-            "peer_perspective": "alice",
-            "memory_scope": None,
-            "message": {
-                "id": f"message-{len(wire.corpus)}",
-                "content": "\n\n".join(paragraphs),
-                "peer_id": author,
-                "session_id": "other-profile",
-                "workspace_id": "hermes",
-                "created_at": f"2026-{day}T08:00:00Z",
-                "token_count": 1,
-            },
-        }
-
     filler = [f"Paragraph {number} is long. " + "Plain words. " * 38 for number in range(30)]
     notice = "[IMPORTANT: Background process proc_1 completed normally (exit code 0).\nbike rack hitch]"
-    wire.corpus = [
-        found("09-07", "assistant", "Order the smaller hitch adapter for the bike rack."),
-        found("09-06", "alice", notice),
-        found("08-01", "alice", *filler[:15], "The bike rack needs a two inch hitch.", *filler[15:]),
-        *(found("07-01", "alice", *filler) for _ in range(20)),
-    ]
+    store(wire, "2026-09-07T08:00:00Z", "assistant", "Order the smaller hitch adapter for the bike rack.")
+    store(wire, "2026-09-06T08:00:00Z", "alice", notice)
+    answer = "The bike rack needs a two inch hitch."
+    store(wire, "2026-08-01T08:00:00Z", "alice", *filler[:15], answer, *filler[15:])
+    for _ in range(20):
+        store(wire, "2026-07-01T08:00:00Z", "alice", *filler)
     value = dispatch(
         agent, "honcho_search", {"query": "Which hitch fits the bike rack?"}, sequential
     )
@@ -1772,16 +1779,50 @@ def test_search_passages_returns_the_matching_text(
         "author": "assistant",
         "content": "Order the smaller hitch adapter for the bike rack.",
     }
-    excerpt = next(row["content"] for row in rows if "two inch hitch" in row["content"])
-    assert "[...]" in excerpt and len(excerpt) < 2000
-    assert "proc_1" not in str(rows)
-    assert [row["created_at"] for row in rows] == sorted(row["created_at"] for row in rows)
+    assert len(rows) == 2
+    excerpt = rows[0]["content"]
+    assert answer in excerpt and len(excerpt) < 500
+    assert excerpt.startswith("[...]") and excerpt.endswith("[...]")
     receipt = value["receipt"]
     assert isinstance(receipt, dict)
     assert receipt["returned_chars"] <= 6000
     request = [body for _, url, body in wire.calls if url.endswith("/search")][-1]
     assert isinstance(request, dict)
     assert request["filters"] == {"peer_perspective": "alice"} and request["limit"] == 100
+
+
+@pytest.mark.parametrize(
+    ("query", "answer"),
+    [
+        ("Which hitch did we choose for the bike rack?", "Order a two inch hitch."),
+        ("PR #42", "PR #42 was approved in September."),
+        ("QA", "QA signed off on the release candidate."),
+    ],
+)
+def test_unrelated_text_does_not_displace_the_answer(
+    installed: tuple[Agent, Wire], query: str, answer: str
+) -> None:
+    agent, wire = installed
+    reconfigure(agent, "  user_peer_id: alice\n  search_passages: true\n")
+    status = ["Project update: " + "The staging build passed. " * 12] * 6
+    now = datetime.now(UTC)
+    for number in range(10):
+        store(wire, now.isoformat(), "assistant", *status, f"Update {number}: still waiting on a bike rack.")
+    store(wire, (now - timedelta(days=180)).isoformat(), "assistant", *status, answer)
+    value = dispatch(agent, "honcho_search", {"query": query}, False)
+    assert value["status"] == "success", value
+    assert answer in str(value["result"])
+    assert "staging" not in str(value["result"])
+
+
+def test_search_passages_keeps_matches_without_a_shared_word(
+    installed: tuple[Agent, Wire],
+) -> None:
+    agent, wire = installed
+    reconfigure(agent, "  user_peer_id: alice\n  search_passages: true\n")
+    store(wire, STAMP, "alice", "Autopay drafts from the joint account.")
+    value = dispatch(agent, "honcho_search", {"query": "electric bill"}, False)
+    assert "Autopay drafts from the joint account." in str(value["result"])
 
 
 @pytest.mark.parametrize(
@@ -1804,6 +1845,34 @@ def test_automatic_recall_mode(
         assert (recalled == "") is not expected
         assert bool(recall_queries(wire.calls[before:])) is expected
     assert dispatch(agent, "honcho_search", {"query": "bike rack"}, False)["status"] == "success"
+
+
+QUESTION = "Which hitch fits the bike rack?"
+TYPED = {"payload": {"text": QUESTION}}
+AUTOMATIC = {
+    "payload": {
+        "text": _mark_internal_notification("[IMPORTANT: 2 background results arrived.]\n\nexit code 0"),
+        "local_automation_v1": {"identity": "completion"},
+    }
+}
+
+
+@pytest.mark.parametrize(
+    ("turn", "expected"),
+    [
+        (_join([TYPED, AUTOMATIC]), True),
+        (_join([AUTOMATIC, TYPED]), True),
+        (_join([AUTOMATIC, AUTOMATIC]), False),
+        (f"What does this line mean?\n\n{INTERNAL_NOTIFICATION_FOOTER}\n\nI saw it today.", True),
+    ],
+    ids=["typed first", "notice first", "notices only", "quoted footer"],
+)
+def test_recall_for_messages_follows_what_a_person_typed(
+    installed: tuple[Agent, Wire], turn: str, expected: bool
+) -> None:
+    agent, _ = installed
+    reconfigure(agent, "  automatic_recall: messages\n")
+    assert bool(_memory_turn_start_and_prefetch(agent, turn)) is expected
 
 
 def test_search_auth_failure_is_not_empty_success(

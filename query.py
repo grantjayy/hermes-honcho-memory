@@ -25,11 +25,13 @@ _RESULT_CHARS = 6000
 _RANK_WEIGHT = 0.3
 _RECENT_WEIGHT = 0.2
 _RECENT_DAYS = 60
+# A passage must match at least this share as well as the best passage found.
+_MATCH_SHARE = 0.3
 # The JSON fields around the passages of one message.
 _ROW_CHARS = 120
 
 _BLOCK = re.compile(r"\n\s*\n|\n(?=[-*#\d])")
-_WORD = re.compile(r"\w{3,}")
+_WORD = re.compile(r"\w+")
 _CUT = "[...]"
 
 
@@ -61,9 +63,11 @@ def matching_passages(
 ) -> list[tuple[Message, str]]:
     """Return the text of each message that matches the query best, oldest message first.
 
-    ``messages`` is in the server's order, best first. A passage scores by the rare query
-    words in it, by the rank of its message, and by its age, because a later statement often
-    replaces an earlier one. ``[...]`` marks text that was left out.
+    ``messages`` is in the server's order, best first. A passage needs query words that weigh
+    something next to those of the best passage. It then ranks by them, by the rank of its
+    message, and by its age, because a later statement often replaces an earlier one. When no
+    passage holds a query word, the server matched by meaning and its order decides.
+    ``[...]`` marks text that was left out.
     """
     split = [split_passages(message.content) for message in messages]
     found = [
@@ -78,20 +82,27 @@ def matching_passages(
         for word in wanted
     }
     total = sum(weight.values()) or 1.0
+    matches = [
+        (rank, place, sum(weight[word] for word in words & wanted) / total)
+        for rank, place, words in found
+    ]
+    enough = _MATCH_SHARE * max((match for *_, match in matches), default=0.0)
 
-    def score(rank: int, words: set[str]) -> float:
+    def score(rank: int, match: float) -> float:
         age_days = (now - messages[rank].created_at).total_seconds() / 86400
         return (
-            sum(weight[word] for word in words & wanted) / total
+            match
             + _RANK_WEIGHT / (1 + rank / 10)
             + _RECENT_WEIGHT * math.exp(-max(0.0, age_days) / _RECENT_DAYS)
         )
 
     chosen: dict[int, list[int]] = {}
     size = 0
-    for rank, place, words in sorted(
-        found, key=lambda item: score(item[0], item[2]), reverse=True
+    for rank, place, match in sorted(
+        matches, key=lambda item: score(item[0], item[2]), reverse=True
     ):
+        if match < enough:
+            continue
         places = chosen.get(rank, [])
         cost = len(split[rank][place]) + (len(_CUT) if places else _ROW_CHARS)
         if len(places) < _PASSAGES_PER_MESSAGE and size + cost <= _RESULT_CHARS:

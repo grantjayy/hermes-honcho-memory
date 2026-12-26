@@ -101,6 +101,18 @@ def is_system_notice(content: str) -> bool:
     return bool(_NOTICE.match(content)) or _INTERNAL_FOOTER in content
 
 
+# Hermes joins queued input into one turn and labels each part when a person typed some of it.
+_TYPED_PART = re.compile(r"(?:^|\n\n)\[User message\]\n")
+
+
+def is_notice_turn(content: str) -> bool:
+    """Whether a turn holds only gateway notices, so that no person asks anything in it."""
+    last_paragraph = content.rstrip().rpartition("\n\n")[2]
+    return (
+        bool(_NOTICE.match(content)) or last_paragraph.startswith(_INTERNAL_FOOTER)
+    ) and not _TYPED_PART.search(content)
+
+
 # Hermes runs these sessions on the "cli" platform with a primary context, so only the
 # stored label shows that a program, not a person, writes their prompts.
 _AGENT_SOURCES = frozenset({"oneshot", "tool"})
@@ -750,7 +762,7 @@ class HonchoMemoryProvider(MemoryProvider):
         try:
             op = self._snapshot(query, session_id)
             mode = op.config.automatic_recall
-            if mode == "never" or (mode == "messages" and is_system_notice(query)):
+            if mode == "never" or (mode == "messages" and is_notice_turn(query)):
                 return ""
             with self._lock:
                 retrieval = self._retrieval
