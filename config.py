@@ -7,6 +7,7 @@ from agent.secret_scope import current_secret_scope, get_secret
 from hermes_cli.config import load_config
 
 Level = Literal["minimal", "low", "medium", "high", "max"]
+RecallMode = Literal["always", "messages", "never"]
 
 
 def level(value: object) -> Level:
@@ -21,6 +22,16 @@ def level(value: object) -> Level:
             return "high"
         return "max"
     raise ValueError("Invalid reasoning_level")
+
+
+def recall_mode(value: object) -> RecallMode:
+    if value == "always":
+        return "always"
+    if value == "messages":
+        return "messages"
+    if value == "never":
+        return "never"
+    raise ValueError("automatic_recall must be always, messages, or never")
 
 
 def text(value: object, field_name: str) -> str:
@@ -53,6 +64,8 @@ class Config:
     author_peers: bool = False
     # Explicit reasoning can take longer than automatic recall and has its own deadline.
     tool_timeout: float = 300.0
+    search_passages: bool = False
+    automatic_recall: RecallMode = "always"
 
     @classmethod
     def load(cls) -> "Config":
@@ -78,6 +91,9 @@ class Config:
         author_peers = raw.get("author_peers", False)
         if not isinstance(author_peers, bool):
             raise TypeError("author_peers must be a boolean")
+        search_passages = raw.get("search_passages", False)
+        if not isinstance(search_passages, bool):
+            raise TypeError("search_passages must be a boolean")
         return cls(
             key or "",
             workspace,
@@ -89,4 +105,6 @@ class Config:
             bool(raw.get("ai_observe_others", True)),
             author_peers,
             tool_timeout,
+            search_passages,
+            recall_mode(raw.get("automatic_recall", "always")),
         )

@@ -42,6 +42,8 @@ hermes-honcho-memory:
   assistant_peer_id: ""
   author_peers: false
   ai_observe_others: true
+  search_passages: false
+  automatic_recall: always
 ```
 
 - `memory.provider`: Selects this external memory provider.
@@ -54,6 +56,8 @@ hermes-honcho-memory:
 - `assistant_peer_id`: Names the assistant peer. Leave blank to derive it from the profile.
 - `author_peers`: Uses separate peers for individual human senders when Hermes supplies author metadata.
 - `ai_observe_others`: Reads the user through the assistant’s observations. Set to `false` to use the user’s own perspective.
+- `search_passages`: Set to `true` to make `honcho_search` return only the passages that match the query, with their dates. By default it returns up to ten whole messages.
+- `automatic_recall`: Chooses the turns that get the memory block. `always` is the default. `messages` skips turns that an automated gateway notice starts. `never` turns the block off, and the explicit tools still work.
 
 ## How it works
 
