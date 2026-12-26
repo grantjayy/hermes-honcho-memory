@@ -9,9 +9,18 @@ QUERY: dict[str, object] = {
     "type": "string",
     "description": "Current question; preserve exact identifiers and constraints.",
 }
+SEARCH = "Search raw messages across the target peer's sessions, including all authors. Bounded ranked results, not exhaustive history."
+SEARCH_PASSAGES = (
+    "Search earlier conversations with the user, including other threads and every profile that "
+    "shares this memory. Use it when a request builds on earlier work, a decision, a preference, "
+    "or anything the user may have said before, and before you ask the user for such a fact. "
+    "Returns the matching passages with dates, oldest first. A later passage can replace an "
+    "earlier one. [...] marks text that was left out. Search again with more specific words to "
+    "read more of it."
+)
 
 
-def schemas() -> list[dict[str, object]]:
+def schemas(search_passages: bool = False) -> list[dict[str, object]]:
     definitions: list[tuple[str, str, dict[str, object], list[str]]] = [
         (
             "honcho_profile",
@@ -21,7 +30,7 @@ def schemas() -> list[dict[str, object]]:
         ),
         (
             "honcho_search",
-            "Search raw messages across the target peer's sessions, including all authors. Bounded ranked results, not exhaustive history.",
+            SEARCH_PASSAGES if search_passages else SEARCH,
             {"query": QUERY, "peer": PEER},
             ["query"],
         ),

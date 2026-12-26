@@ -42,7 +42,7 @@ class Client:
         self.fail_search = fail_search
         self.searches = 0
 
-    def search(self, query, filters=None):
+    def search(self, query, filters=None, limit=10):
         self.searches += 1
         if self.fail_search:
             raise HonchoTimeout("fixture timeout")
@@ -119,4 +119,18 @@ def test_invalid_tool_timeout_is_rejected(modules, value):
         return_value={"hermes-honcho-memory": {"tool_timeout": value}},
     ):
         with pytest.raises(ValueError, match="tool_timeout"):
+            modules.Config.load()
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [("automatic_recall", False), ("automatic_recall", "off"), ("search_passages", "yes")],
+)
+def test_invalid_recall_settings_are_rejected(modules, setting, value):
+    with patch.object(
+        sys.modules[modules.__package__ + ".config"],
+        "load_config",
+        return_value={"hermes-honcho-memory": {setting: value}},
+    ):
+        with pytest.raises((TypeError, ValueError), match=setting):
             modules.Config.load()

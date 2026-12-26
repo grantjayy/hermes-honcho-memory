@@ -13,6 +13,7 @@ Both timeout settings must be finite and positive. The base URL cannot be blank.
 ## Automatic recall
 
 One recall block has an 8,000-character limit, including the receipt. Reserved space is 2,500 characters for recent activity, 3,500 for facts, and 1,500 for observations.
+`automatic_recall` decides which turns get the block. With `messages`, a turn that holds only gateway notices makes no recall request. A question that Hermes joined with a notice still gets its block. With `never`, no turn does.
 Recent activity omits the current thread. It keeps up to 1,000 characters per user message and 400 per assistant reply.
 Honcho session context supplies dated messages and profile facts. Peer context supplies ranked observations, excluding duplicates from the facts section. Both sections list facts newest first, so when a section is over its limit, the oldest facts are cut. A fact that Honcho inferred carries its level, such as `(deductive)`, after the date.
 The provider does not inject the peer card. Use `honcho_profile` to read it.
@@ -34,6 +35,9 @@ During an event watch wake, the card and conclusion tools refuse to write, becau
 With author peers enabled, each human sender gets a separate peer. The sender identity is captured before queuing a write.
 The assistant does not invite Honcho to extract facts about itself. A failed bot join refuses the write.
 Session switches, resets, and shutdown invalidate pending work. The provider cannot retract a request it already sent.
+
+With `search_passages`, `honcho_search` asks Honcho for up to 100 messages and leaves out saved gateway notices. It cuts the rest into passages of up to 350 characters. A passage must match the query at least 30% as well as the best passage. It then ranks by the rare query words in it, by the rank of its message, and by its age. If no passage holds a query word, the order from Honcho decides. No model call is involved.
+The result holds up to three passages per message and about 6,000 characters in total, oldest message first. `[...]` marks text that was left out.
 
 Explicit tools do not share the automatic recall budget. Reasoning does not override the server’s model or output token limit.
 Conclusion deletion checks the observer and target before sending the delete request. That check and deletion are not a single server operation.
