@@ -21,6 +21,14 @@ REPLY_CHARS = 400
 
 _MARK = " [...]"
 
+# Marks a stored copy of the reply that the next message answers. Honcho reads it as context;
+# the original is stored too, so recall and search leave the copy out.
+ANSWERED_REPLY = "answered_reply"
+
+
+def is_answered_reply(metadata: dict[str, object]) -> bool:
+    return metadata.get(ANSWERED_REPLY) is True
+
 
 def brief(content: str, reply: bool) -> tuple[str, bool]:
     """Return the shortened entry and whether anything was cut."""
@@ -114,10 +122,11 @@ class Recall:
                     {
                         "summary": True,
                         # Without a budget Honcho returns up to 100k tokens of history
-                        # (~550 KB) and assembly keeps under 18k characters. 8k tokens
-                        # covers the 18k-character section plus the 30 conclusions and
-                        # peer card that count against the same budget.
-                        "tokens": 8000,
+                        # (~550 KB) and assembly keeps a few thousand characters. The
+                        # conclusions and the answered-reply copies count against this
+                        # budget. In a replay of 430 turns, 12.5k tokens with the copies
+                        # filled the recent section as often as 8k did without them.
+                        "tokens": 12500,
                         "peer_target": user,
                         "search_query": query,
                         "search_top_k": 30,
@@ -137,7 +146,10 @@ class Recall:
             entries = []
             clipped = False
             for m in context.messages:
-                if m.metadata.get("conversation_id") == conversation:
+                if (
+                    is_answered_reply(m.metadata)
+                    or m.metadata.get("conversation_id") == conversation
+                ):
                     continue
                 reply = replies and m.peer_id == observer
                 value, cut = brief(m.content, reply)

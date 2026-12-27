@@ -350,6 +350,14 @@ def installed(
         reset_secret_scope(token)
 
 
+def turn_rows(write: object) -> list[dict[str, object]]:
+    """Return the messages of one saved turn, without the reply that its prompt answers."""
+    assert isinstance(write, dict)
+    answered, *rows = write["messages"]
+    assert answered["metadata"]["answered_reply"] is True
+    return rows
+
+
 def reconfigure(agent: Agent, settings: str) -> None:
     """Start the provider again with more lines in its settings block."""
     with (Path(os.environ["HERMES_HOME"]) / "config.yaml").open("a") as config:
@@ -448,7 +456,7 @@ def test_conclusion_uses_existing_profile_session(
         if synced:
             provider.sync_turn("Keep the offline constraint", "Confirmed offline only", session_id=agent.session_id)
             assert sessions == {"project-fixture"}
-            messages = next(body["messages"] for method, url, body in wire.calls if url.endswith("/messages"))
+            messages = next(turn_rows(body) for method, url, body in wire.calls if url.endswith("/messages"))
             assert [(row["peer_id"], row["content"]) for row in messages] == [
                 ("fixture-user", "Keep the offline constraint"),
                 ("fixture-assistant", "Confirmed offline only"),
@@ -545,7 +553,7 @@ def test_derived_user_peer_uses_valid_characters(
     prefix = hashlib.sha256(
         json.dumps([os.environ["HERMES_HOME"], "profile-one"]).encode()
     ).hexdigest()
-    assert [row["peer_id"] for row in writes[-1]["messages"]] == [
+    assert [row["peer_id"] for row in turn_rows(writes[-1])] == [
         prefix + "-" + suffix,
         prefix + "-ai",
     ]
@@ -801,7 +809,9 @@ def test_profile_write_lane_and_cron_mutators(installed: tuple[Agent, Wire]) -> 
         cron_agent._memory_manager.shutdown_all()
 
 
-def complete_turn(agent: Agent, wire: Wire, content: str) -> list[object]:
+def complete_turn(
+    agent: Agent, wire: Wire, content: str, messages: list[dict[str, object]] | None = None
+) -> list[object]:
     """Finish one native turn and return the message writes it sent."""
     before = len(wire.calls)
     AIAgent._sync_external_memory_for_turn(
@@ -809,6 +819,7 @@ def complete_turn(agent: Agent, wire: Wire, content: str) -> list[object]:
         original_user_message=content,
         final_response="complete answer",
         interrupted=False,
+        messages=messages,
     )
     assert agent._memory_manager is not None
     assert agent._memory_manager.flush_pending(timeout=5)
@@ -816,6 +827,95 @@ def complete_turn(agent: Agent, wire: Wire, content: str) -> list[object]:
         body for method, url, body in wire.calls[before:]
         if method == "POST" and url.endswith("/messages")
     ]
+
+
+@pytest.mark.parametrize("prompt", [
+    "Y",
+    "[IMPORTANT: Background process proc_1 completed.]\n\n[User message]\nY",
+    [{"type": "image_url", "image_url": {"url": "file:///a.png"}}, {"type": "text", "text": "Y"}],
+])
+def test_answer_is_saved_after_the_reply_it_answers(
+    installed: tuple[Agent, Wire], prompt: object,
+) -> None:
+    agent, wire = installed
+    proposal = "Both fixes work. Shall I post them?"
+    typed = "[1 image] Y" if isinstance(prompt, list) else "Y"
+    first = [
+        {"role": "user", "content": "Test both fixes."},
+        {"role": "assistant", "content": proposal},
+    ]
+    messages: list[dict[str, object]] = [
+        *first,
+        {"role": "user", "content": "[kanban] Task t_1 completed."},
+        {"role": "assistant", "content": "Reading the card.", "tool_calls": [{"id": "1"}]},
+        {"role": "tool", "content": "done"},
+        {"role": "assistant", "content": "[SILENT]"},
+        {"role": "user", "content": prompt},
+        {"role": "assistant", "content": "Posting both.", "tool_calls": [{"id": "2"}]},
+        {"role": "tool", "content": "posted"},
+        {"role": "assistant", "content": "complete answer"},
+    ]
+
+    (write,) = complete_turn(agent, wire, typed, messages)
+
+    assert isinstance(write, dict)
+    rows = write["messages"]
+    assert [row["content"] for row in rows] == [proposal, typed, "complete answer"]
+    assert rows[0]["peer_id"] == rows[2]["peer_id"] != rows[1]["peer_id"]
+    assert rows[0]["metadata"] == {"conversation_id": "conversation", "answered_reply": True}
+    assert rows[1]["metadata"] == rows[2]["metadata"] == {"conversation_id": "conversation"}
+
+    (write,) = complete_turn(agent, wire, "Test both fixes.", first)
+    assert isinstance(write, dict)
+    note, *turn = write["messages"]
+    assert "does not answer any message above" in note["content"]
+    assert note["metadata"] == {"conversation_id": "conversation", "answered_reply": True}
+    assert [row["content"] for row in turn] == ["Test both fixes.", "complete answer"]
+
+
+def test_long_answered_reply_keeps_its_end(installed: tuple[Agent, Wire]) -> None:
+    agent, wire = installed
+    reply = "Evidence. " * 3000 + "Shall I post them?"
+    (write,) = complete_turn(agent, wire, "Y", [
+        {"role": "assistant", "content": reply},
+        {"role": "user", "content": "Y"},
+    ])
+    assert isinstance(write, dict)
+    copy, answer, _ = write["messages"]
+    assert answer["content"] == "Y"
+    assert copy["content"].endswith("Shall I post them?") and len(copy["content"]) == 25000
+
+
+@pytest.mark.parametrize("passages", [False, True])
+def test_answered_reply_copy_is_not_read_back(
+    installed: tuple[Agent, Wire], passages: bool,
+) -> None:
+    agent, wire = installed
+    if passages:
+        reconfigure(agent, "  user_peer_id: alice\n  search_passages: true\n")
+    else:
+        reconfigure(agent, "  user_peer_id: alice\n")
+    for number in range(12):
+        reply = f"Proposal {number}: post the bike rack fix?"
+        for metadata in ({}, {"answered_reply": True}):
+            store(wire, f"2026-09-{number + 1:02}T08:00:00Z", "assistant", reply)
+            message = wire.corpus[-1]["message"]
+            assert isinstance(message, dict)
+            message["metadata"] = {"conversation_id": "sibling", **metadata}
+
+    found = dispatch(agent, "honcho_search", {"query": "bike rack fix"}, False)
+    wire.context_messages = [dict(row["message"]) for row in wire.corpus]
+    wire.corpus = []
+    context = dispatch(agent, "honcho_context", {}, False)
+    recalled = _memory_turn_start_and_prefetch(agent, "What about the bike rack fix?")
+
+    contents = [row["content"] for row in found["result"]]
+    assert len(contents) == len(set(contents)) == (12 if passages else 10)
+    previews = [row["content"] for row in context["result"]["messages"]]
+    assert previews == [f"Proposal {number}: post the bike rack fix?" for number in range(2, 12)]
+    assert context["receipt"]["retrieved"] == 12
+    for number in range(12):
+        assert recalled.count(f"Proposal {number}:") == 1
 
 
 @pytest.mark.parametrize("source", ["oneshot", "tool"])
@@ -2055,7 +2155,7 @@ def test_completed_write_lifetime(
     for url, body in writes:
         assert "/sessions/profile-one/messages" in url
         assert isinstance(body, dict)
-        rows = body["messages"]
+        rows = turn_rows(body)
         assert isinstance(rows, list)
         assert [row["content"] for row in rows] == [
             "completed exact-ID question",

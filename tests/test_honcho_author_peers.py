@@ -57,7 +57,12 @@ class Service:
 
     def add_messages(self, rows):
         self.events.append("write")
-        self.rows.extend(rows)
+        # Each write starts with the reply that the prompt answers. test_honcho covers its text.
+        answered, *turn_rows = rows
+        assert answered.metadata["answered_reply"] is True
+        assert answered.peer_id == rows[-1].peer_id
+        assert answered.metadata["conversation_id"] == rows[-1].metadata["conversation_id"]
+        self.rows.extend(turn_rows)
 
 
 @pytest.fixture
@@ -361,7 +366,7 @@ def test_project_recall_requests_a_token_budget(provider, modules):
     session_params = next(
         call.args[2] for call in read.call_args_list if "/sessions/" in call.args[1]
     )
-    assert session_params["tokens"] == 8000
+    assert session_params["tokens"] == 12500
 
 
 @pytest.mark.parametrize("side", ["user", "assistant"])
