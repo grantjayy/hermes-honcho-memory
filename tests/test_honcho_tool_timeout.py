@@ -10,6 +10,8 @@ from unittest.mock import patch
 import pytest
 from honcho import TimeoutError as HonchoTimeout
 
+import gateway.response_filters  # noqa: F401 -- provider.py needs it; load it before the fixture replaces its dependencies
+
 
 @pytest.fixture
 def modules(monkeypatch):
