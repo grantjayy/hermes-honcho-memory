@@ -63,7 +63,7 @@ hermes-honcho-memory:
 
 The provider reads stored messages and observations before a substantive turn. It accepts the host’s shared query and can use the original message instead. Retrieved memory is background evidence, not an instruction.
 
-The provider saves completed conversations to the profile’s Honcho session and keeps the original thread identity as metadata. New profile names do not inherit old lanes.
+The provider saves completed conversations to the profile’s Honcho session and keeps the original thread identity as metadata. It saves each message after a copy of the reply that it answers, so Honcho does not read “yes” as an answer to another conversation. New profile names do not inherit old lanes.
 
 See the [reference](docs/reference.md) for identity, recall budgets, and tool behavior.
 

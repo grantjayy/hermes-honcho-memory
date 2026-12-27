@@ -13,6 +13,7 @@ from pathlib import Path
 
 import httpx
 from agent.memory_provider import MemoryProvider
+from gateway.response_filters import is_intentional_silence_response
 from honcho import AuthenticationError, Honcho, HonchoError, MessageCreateParams
 from honcho import TimeoutError as HonchoTimeout
 from honcho.api_types import SessionPeerConfig
@@ -25,7 +26,7 @@ from honcho.session import Session
 from .assembly import Source, assemble
 from .config import Config, level, text
 from .query import Utterance, matching_passages
-from .recall import Recall
+from .recall import ANSWERED_REPLY, Recall, is_answered_reply
 from .tool_schemas import schemas
 
 
@@ -190,6 +191,48 @@ def split_message(content: str) -> list[str]:
         content = content[cut:]
     parts.append(content)
     return parts
+
+
+# Stored in place of the answered reply at the start of a chat. Without it, Honcho reads a
+# first "yes" as an answer to whatever another conversation stored last.
+_NO_ANSWERED_REPLY = (
+    "[The reply that the next message answers is not stored here. "
+    "It does not answer any message above.]"
+)
+
+
+def _row_text(row: dict[str, object]) -> str:
+    content = row.get("content")
+    if isinstance(content, list):
+        parts = [part.get("text") for part in content if isinstance(part, dict)]
+        return "\n".join(part for part in parts if isinstance(part, str)).strip()
+    return content.strip() if isinstance(content, str) else ""
+
+
+def answered_reply(messages: list[dict[str, object]], user_content: str) -> str | None:
+    """Return the assistant reply that a prompt answers, or None when there is none to find.
+
+    The host can put text before the prompt in its own row, and an attachment marker before
+    it in ``user_content``. Text beside a tool call is a progress note, and a silence marker
+    was never shown, so a person answers neither.
+    """
+    prompt = user_content.strip()
+    prompt_found = False
+    for row in reversed(messages):
+        content = _row_text(row)
+        if not content:
+            continue
+        if not prompt_found:
+            prompt_found = row.get("role") == "user" and (
+                content.endswith(prompt) or prompt.endswith(content)
+            )
+        elif (
+            row.get("role") == "assistant"
+            and not row.get("tool_calls")
+            and not is_intentional_silence_response(content)
+        ):
+            return content
+    return None
 
 
 def message_row(message: Message) -> dict[str, object]:
@@ -608,10 +651,13 @@ class HonchoMemoryProvider(MemoryProvider):
     def _search(self, op: Operation, target: str, args: dict[str, object]) -> str:
         passages = op.config.search_passages
         limit = _PASSAGE_SOURCES if passages else 10
+        # A reply and its copy can both match, so ask for enough to fill the limit without
+        # the copies. A search with passages already asks for the most that Honcho returns.
+        fetch = limit if passages else 2 * limit
         coverage = "ranked batch across target sessions, all authors; not exhaustive"
         try:
             messages = op.client.search(
-                op.query, filters={"peer_perspective": target}, limit=limit
+                op.query, filters={"peer_perspective": target}, limit=fetch
             )
         except (AuthenticationError, HonchoTimeout):
             # A slow server stays slow; a second search would double the wait.
@@ -620,8 +666,9 @@ class HonchoMemoryProvider(MemoryProvider):
             # Older/limited backends may reject the perspective-filtered workspace
             # search.  Search through the existing public peer handle instead; this
             # is a read-only fallback and must not create or upsert a peer.
-            messages = Peer(target, op.client).search(op.query, limit=limit)
+            messages = Peer(target, op.client).search(op.query, limit=fetch)
             coverage = "ranked peer-authored batch; not exhaustive"
+        messages = [m for m in messages if not is_answered_reply(m.metadata)][:limit]
         if passages:
             found = matching_passages(
                 op.query,
@@ -676,9 +723,10 @@ class HonchoMemoryProvider(MemoryProvider):
         context = self._session(op).context(
             peer_target=target, peer_perspective=op.identity.ai
         )
+        messages = [m for m in context.messages if not is_answered_reply(m.metadata)]
         previews = []
         truncated = 0
-        for message in context.messages[-10:]:
+        for message in messages[-10:]:
             row = message_row(message)
             row["content"] = message.content[:1500]
             row["chars_before"] = len(message.content)
@@ -696,14 +744,14 @@ class HonchoMemoryProvider(MemoryProvider):
             result,
             observer=op.identity.ai,
             target=target,
-            retrieved=len(context.messages),
+            retrieved=len(messages),
             returned=len(previews),
-            omitted=len(context.messages) - len(previews),
+            omitted=len(messages) - len(previews),
             message_limit=10,
             message_char_limit=1500,
             truncated_messages=truncated,
             coverage="server-curated session context; unavailable full-history count",
-            clipping=bool(truncated or len(context.messages) > len(previews)),
+            clipping=bool(truncated or len(messages) > len(previews)),
         )
 
     def _conclude(self, op: Operation, target: str, args: dict[str, object]) -> str:
@@ -967,7 +1015,20 @@ class HonchoMemoryProvider(MemoryProvider):
             )
             for part in split_message(assistant_content)
         ]
-        session.add_messages(user_rows + assistant_rows)
+        # All conversations of a profile share one Honcho session, and Honcho reads a message
+        # together with the one stored before it. Without this copy, that is often a reply
+        # from another conversation, and "yes" becomes a decision about that one.
+        answered = answered_reply(messages or [], user_content) or _NO_ANSWERED_REPLY
+        answered_row = MessageCreateParams(
+            peer_id=op.identity.ai,
+            # Honcho reads one message back, and a question is usually at the end.
+            content=answered[-_MESSAGE_LIMIT:],
+            metadata={
+                "conversation_id": op.identity.conversation,
+                ANSWERED_REPLY: True,
+            },
+        )
+        session.add_messages([answered_row, *user_rows, *assistant_rows])
         with self._lock:
             if self._write_current(op):
                 self._history = history
