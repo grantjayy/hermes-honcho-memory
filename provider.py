@@ -117,6 +117,9 @@ def is_notice_turn(content: str) -> bool:
 # stored label shows that a program, not a person, writes their prompts.
 _AGENT_SOURCES = frozenset({"oneshot", "tool"})
 
+# A service opens these sessions with its event, but a person can answer in the same session.
+_EVENT_SOURCE = "webhook"
+
 
 def session_source(home: Path, session_id: str) -> str | None:
     """Return the source label Hermes stored for a session, or None without a row."""
@@ -149,6 +152,22 @@ def launched_by_agent() -> bool:
         # Older Hermes releases do not record who submitted a prompt.
         return False
     return hermes_launched_turn()
+
+
+def typed_in_client() -> bool:
+    """Whether a chat client submitted the prompt of the turn that is running."""
+    try:
+        from gateway.session_ingress import viewer_turn
+    except ImportError:
+        # Older Hermes releases take no client input in a webhook session.
+        return False
+    return viewer_turn.get() is not None
+
+
+def is_bot_author(author_id: object, is_bot: object) -> bool:
+    return is_bot is True or (
+        isinstance(author_id, str) and author_id.startswith("bot:")
+    )
 
 
 # The most messages that Honcho returns for one search. Passages of all of them compete.
@@ -195,6 +214,7 @@ class HonchoMemoryProvider(MemoryProvider):
         self._query = ""
         # Kept apart from _query, which compression clears in the middle of a turn.
         self._watch_turn = False
+        self._bot_turn = False
         self._identity: Identity | None = None
         self._home: Path | None = None
         self._client: Honcho | None = None
@@ -309,7 +329,7 @@ class HonchoMemoryProvider(MemoryProvider):
         author_name = text(name, "author_name") if name is not None else None
         if not isinstance(is_bot, bool):
             raise TypeError("author_is_bot must be a boolean")
-        is_bot = is_bot or author_id.startswith("bot:")
+        is_bot = is_bot_author(author_id, is_bot)
         sanitized_id = re.sub(
             r"[^a-zA-Z0-9_-]",
             "-",
@@ -336,6 +356,9 @@ class HonchoMemoryProvider(MemoryProvider):
             self._generation += 1
             self._turn, self._query = turn_number, message
             self._watch_turn = bool(_WATCH_WAKE.match(message))
+            self._bot_turn = is_bot_author(
+                kwargs.get("author_id"), kwargs.get("author_is_bot", False)
+            )
             self._author = self._normalize_author(
                 kwargs.get("author_id"),
                 kwargs.get("author_name"),
@@ -385,6 +408,7 @@ class HonchoMemoryProvider(MemoryProvider):
             if reset:
                 self._author = None
                 self._watch_turn = False
+                self._bot_turn = False
             self._turn = 0
 
     def _snapshot(
@@ -439,10 +463,14 @@ class HonchoMemoryProvider(MemoryProvider):
             return not self._closed and op.identity is self._identity
 
     def _agent_written(self, op: Operation) -> bool:
-        """Whether an agent wrote this turn's prompt, so nothing in it is the user's words."""
-        return launched_by_agent() or (
-            self._home is not None
-            and session_source(self._home, op.identity.session) in _AGENT_SOURCES
+        """Whether a program wrote this turn's prompt, so nothing in it is the user's words."""
+        if launched_by_agent():
+            return True
+        if self._home is None:
+            return False
+        source = session_source(self._home, op.identity.session)
+        return source in _AGENT_SOURCES or (
+            source == _EVENT_SOURCE and not typed_in_client()
         )
 
     @staticmethod
@@ -515,15 +543,18 @@ class HonchoMemoryProvider(MemoryProvider):
                 raise ValueError("query must not be blank")
             op = self._snapshot(query, tool=True)
             with self._lock:
-                watch_turn = self._watch_turn
+                # With author peers, a bot has its own peer and is not mistaken for the user.
+                untyped_turn = self._watch_turn or (
+                    self._bot_turn and not op.config.author_peers
+                )
             mutating = (tool_name == "honcho_profile" and bool(args.get("card"))) or (
                 tool_name == "honcho_conclude" and not args.get("list", False)
             )
-            # A watch wake carries untrusted event text, so it must not become a fact
+            # Nobody typed a watch wake or a bot's message, so it must not become a fact
             # about the user through a tool either.
             if mutating and (
                 not op.identity.primary
-                or watch_turn
+                or untyped_turn
                 or self._agent_written(op)
             ):
                 raise ValueError("Writes excluded for this execution context")
@@ -835,8 +866,16 @@ class HonchoMemoryProvider(MemoryProvider):
                 if turn_author is not None
                 else self._author
             )
+            bot_turn = (
+                is_bot_author(turn_author.get("id"), turn_author.get("is_bot", False))
+                if turn_author is not None
+                else self._bot_turn
+            )
             op = replace(self._snapshot(session_id=session_id), author=author)
         try:
+            # Without author peers, the only peer for the prompt is the user's.
+            if bot_turn and not op.config.author_peers:
+                return
             self._sync(op, user_content, assistant_content, messages)
         finally:
             self._release()

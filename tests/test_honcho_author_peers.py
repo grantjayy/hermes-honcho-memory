@@ -185,22 +185,23 @@ def test_name_cache_and_turn_targets(provider, modules):
     assert "empty" in result
 
 
-def test_disabled_preserves_original_writes(provider):
+def test_disabled_saves_people_as_the_user_and_skips_bots(provider):
     instance, service = provider
-    original = instance._identity.user
     turn(instance, 1, "U123", "Jassie")
-    turn(instance, 2, "bot:B123", "Robot", author_is_bot=True)
-    assert [row.peer_id for row in service.rows[::2]] == [original] * 2
-    assert all(row.metadata == {"conversation_id": "thread"} for row in service.rows)
+    assert service.rows[0].peer_id == instance._identity.user
+    assert service.rows[0].metadata == {"conversation_id": "thread"}
+    assert service.events == ["session", "write"]
+    turn(instance, 2, "B123", "Robot", author_is_bot=True)
+    turn(instance, 3, "bot:B123", "Robot")
+    assert service.events == ["session", "write"]
+    # A queued write follows its own author, not the turn that started after it.
+    robot = {"id": "bot:B123", "name": "Robot", "is_bot": True}
+    person = {"id": "U123", "name": "Jassie", "is_bot": False}
+    instance.sync_turn("hello", "reply", turn_author=person)
     assert service.events == ["session", "write"] * 2
-    instance.sync_turn(
-        "hello",
-        "reply",
-        turn_author={"id": "bot:B123", "name": "Robot", "is_bot": True},
-    )
-    assert service.rows[4].peer_id == original
-    assert service.rows[4].metadata == {"conversation_id": "thread"}
-    assert service.events == ["session", "write"] * 3
+    instance.on_turn_start(4, "hello", author_id="U123", author_name="Jassie")
+    instance.sync_turn("hello", "reply", turn_author=robot)
+    assert service.events == ["session", "write"] * 2
 
 
 def test_session_switch_invalidates_pending_write(provider, modules):

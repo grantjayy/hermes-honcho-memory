@@ -30,7 +30,9 @@ A recognized gateway envelope skips the entire turn, including the reply. A quot
 
 Sessions stored with the source `oneshot` or `tool` can recall but never write, because a program writes their prompts. This includes `hermes chat -q` and `hermes -z`, and it still applies when someone resumes the session.
 A prompt that one Hermes turn submits to another session also writes nothing. Later messages from a person in that session are saved. Hermes releases that do not record who submitted a prompt still save it.
-During an event watch wake, the card and conclusion tools refuse to write, because the wake carries untrusted event text.
+In a session with the source `webhook`, only prompts that a chat client submits are saved. The report that a service delivers writes nothing, and a person's answer to it in the same session is saved.
+A turn whose author Hermes marks as a bot writes nothing, unless author peers are enabled. A program that sends its own text to a person's session through `prompt.submit` sets that mark with `turn_author: {"id": "bot:<name>", "name": "<name>", "is_bot": true}`. Hermes then also keeps the text apart from messages that a person queued beside it.
+During an event watch wake and in every turn that saves nothing for these reasons, the card and conclusion tools refuse to write, because nobody typed the prompt.
 
 With author peers enabled, each human sender gets a separate peer. The sender identity is captured before queuing a write.
 The assistant does not invite Honcho to extract facts about itself. A failed bot join refuses the write.
