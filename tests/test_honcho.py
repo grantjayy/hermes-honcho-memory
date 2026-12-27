@@ -26,6 +26,7 @@ from gateway.platforms.base import MessageEvent
 from gateway.run_notifications import INTERNAL_NOTIFICATION_FOOTER, _mark_internal_notification
 from gateway.session import SessionEntry, SessionSource, SessionStore
 from gateway.session_finite import finite_turn_scope
+from gateway.session_ingress import viewer_turn
 from gateway.session_queue_batch import _join
 from persistence import SessionId
 from persistence.conversation.sessions import NewSession
@@ -886,6 +887,49 @@ def test_agent_prompt_in_a_persons_session_is_not_saved(installed: tuple[Agent, 
     assert "typed by a person" in str(complete_turn(agent, wire, "typed by a person"))
     with finite_turn_scope(True):
         assert "one query from a shell" in str(complete_turn(agent, wire, "one query from a shell"))
+
+
+@pytest.mark.parametrize("sequential", [True, False])
+def test_webhook_session_saves_only_what_a_person_typed(
+    installed: tuple[Agent, Wire], sequential: bool,
+) -> None:
+    agent, wire = installed
+    with open_persistence(profile_scope(home=Path(os.environ["HERMES_HOME"]))) as store:
+        store.sessions.create(NewSession(SessionId("conversation"), "webhook"))
+    assert complete_turn(agent, wire, "The service sent a report.") == []
+    before = len(wire.calls)
+    assert dispatch(agent, "honcho_conclude", {"conclusion": "from a report"}, sequential)["status"] == "error"
+    assert len(wire.calls) == before
+    assert dispatch(agent, "honcho_search", {"query": "earlier"}, sequential)["status"] == "success"
+    # The gateway binds the live session while it runs a prompt that a chat client submitted.
+    token = viewer_turn.set(object())
+    try:
+        assert "typed by a person" in str(complete_turn(agent, wire, "typed by a person"))
+        assert dispatch(agent, "honcho_conclude", {"conclusion": "prefers tea"}, sequential)["status"] == "success"
+    finally:
+        viewer_turn.reset(token)
+    assert complete_turn(agent, wire, "The service sent another report.") == []
+
+
+@pytest.mark.parametrize("sequential", [True, False])
+def test_bot_message_in_a_persons_session_is_not_saved(
+    installed: tuple[Agent, Wire], sequential: bool,
+) -> None:
+    agent, wire = installed
+    with open_persistence(profile_scope(home=Path(os.environ["HERMES_HOME"]))) as store:
+        store.sessions.create(NewSession(SessionId("conversation"), "local"))
+    note = "The gateway is back. Go on where you stopped."
+    agent._turn_author = {"id": "bot:helper", "name": "helper", "is_bot": True}
+    _memory_turn_start_and_prefetch(agent, note, agent._turn_author)
+    before = len(wire.calls)
+    for name, args in (("honcho_profile", {"card": ["from a bot"]}), ("honcho_conclude", {"conclusion": "from a bot"})):
+        assert dispatch(agent, name, args, sequential)["status"] == "error"
+    assert len(wire.calls) == before
+    assert complete_turn(agent, wire, note) == []
+    agent._turn_author = {"id": "uid:1000", "name": None, "is_bot": False}
+    _memory_turn_start_and_prefetch(agent, "typed by a person", agent._turn_author)
+    assert "typed by a person" in str(complete_turn(agent, wire, "typed by a person"))
+    assert dispatch(agent, "honcho_conclude", {"conclusion": "prefers tea"}, sequential)["status"] == "success"
 
 
 @pytest.mark.parametrize("platform", ["subagent", "cli"])
