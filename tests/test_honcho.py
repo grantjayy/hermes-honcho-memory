@@ -18,7 +18,7 @@ import pytest
 
 from agent.agent_init import _init_memory
 from agent.credits_tracker import AgentNotice
-from agent.inline_tool_executors import InlineToolContext, resolve_invoke_tool_executor
+from agent.inline_tool_executors import InlineToolContext, InlineToolExecutor
 from agent.memory_manager import MemoryManager
 from agent.memory_provider import MemoryProvider
 from agent.prompt_builder import steer_user_row
@@ -375,6 +375,18 @@ def reconfigure(agent: Agent, settings: str) -> None:
     _init_memory(agent, {"memory": {"provider": "hermes-honcho-memory"}}, False, "cli")
 
 
+def resolve_concurrent_tool(agent: Agent, name: str) -> InlineToolExecutor | None:
+    # New Hermes routes both consumers through one table; older hosts still split the resolvers.
+    try:
+        from agent.inline_tool_executors import resolve_tool_executor
+    except ImportError:
+        from agent.inline_tool_executors import resolve_invoke_tool_executor
+
+        return resolve_invoke_tool_executor(agent, name)
+    _, executor = resolve_tool_executor(agent, name)
+    return executor
+
+
 def dispatch(
     agent: Agent, name: str, args: dict[str, object], sequential: bool
 ) -> dict[str, object]:
@@ -383,7 +395,7 @@ def dispatch(
             agent, _ToolCallRef(name, args, "task", "call", []), []
         ).execute(args)
     else:
-        executor = resolve_invoke_tool_executor(agent, name)
+        executor = resolve_concurrent_tool(agent, name)
         assert executor is not None, "native concurrent consumer missing"
         result = executor(
             agent,
@@ -1289,7 +1301,7 @@ def test_native_skip_memory_omits_external_provider_and_tools(
         assert child._memory_manager is None
         assert not any(name.startswith("honcho_") for name in child.valid_tool_names)
         assert not child.tools
-        assert resolve_invoke_tool_executor(child, "honcho_conclude") is None
+        assert resolve_concurrent_tool(child, "honcho_conclude") is None
         assert _memory_turn_start_and_prefetch(child, "delegated or flush work") == ""
         assert len(wire.calls) == before
     finally:
