@@ -209,29 +209,48 @@ def _row_text(row: dict[str, object]) -> str:
     return content.strip() if isinstance(content, str) else ""
 
 
-def answered_reply(messages: list[dict[str, object]], user_content: str) -> str | None:
-    """Return the assistant reply that a prompt answers, or None when there is none to find.
+# Hermes writes these lines after the prompt in the row of a message with attachments.
+# Recalled memory can follow them in the same row.
+_ATTACHMENT_LINES = re.compile(r"\n\n\[(?:Image|Audio|Video) attached(?: at)?: ")
+
+
+def _has_prompt(row: dict[str, object], prompt: str) -> bool:
+    """Whether a transcript row holds this prompt.
 
     The host can put text before the prompt in its own row, and an attachment marker before
-    it in ``user_content``. Text beside a tool call is a progress note, and a silence marker
-    was never shown, so a person answers neither.
+    it in ``prompt``.
+    """
+    content = _ATTACHMENT_LINES.split(_row_text(row), maxsplit=1)[0]
+    return (
+        row.get("role") == "user"
+        and bool(content)
+        and (content.endswith(prompt) or prompt.endswith(content))
+    )
+
+
+def answered_reply(messages: list[dict[str, object]], user_content: str) -> str | None:
+    """Return the assistant reply that the prompt of the unfinished last turn answers.
+
+    ``messages`` ends before the final reply to that prompt. None means that there is no
+    such reply, or that the prompt is not in this turn. A person often sends the same short
+    answer again, so an earlier turn must not match. Text beside a tool call is a progress
+    note, and a silence marker was never shown, so a person answers neither.
     """
     prompt = user_content.strip()
     prompt_found = False
     for row in reversed(messages):
-        content = _row_text(row)
-        if not content:
-            continue
-        if not prompt_found:
-            prompt_found = row.get("role") == "user" and (
-                content.endswith(prompt) or prompt.endswith(content)
-            )
-        elif (
-            row.get("role") == "assistant"
-            and not row.get("tool_calls")
-            and not is_intentional_silence_response(content)
-        ):
-            return content
+        if not prompt_found and _has_prompt(row, prompt):
+            prompt_found = True
+        elif row.get("role") == "assistant" and not row.get("tool_calls"):
+            content = _row_text(row)
+            if not content:
+                continue
+            # A finished reply ends an earlier turn. A compaction summary can stand where
+            # the reply was.
+            if not prompt_found or row.get("_compressed_summary"):
+                return None
+            if not is_intentional_silence_response(content):
+                return content
     return None
 
 
@@ -258,6 +277,10 @@ class HonchoMemoryProvider(MemoryProvider):
         # Kept apart from _query, which compression clears in the middle of a turn.
         self._watch_turn = False
         self._bot_turn = False
+        # The transcripts that compaction replaced, oldest first: just before this turn
+        # started, and since then.
+        self._compacted_before_turn: list[list[dict[str, object]]] = []
+        self._compacted: list[list[dict[str, object]]] = []
         self._identity: Identity | None = None
         self._home: Path | None = None
         self._client: Honcho | None = None
@@ -399,6 +422,14 @@ class HonchoMemoryProvider(MemoryProvider):
             self._generation += 1
             self._turn, self._query = turn_number, message
             self._watch_turn = bool(_WATCH_WAKE.match(message))
+            # Compaction for this turn can run just before this hook, when the new prompt is
+            # the last row. Other transcripts are from a turn that ended without a write.
+            self._compacted_before_turn = [
+                rows
+                for rows in self._compacted
+                if rows and _has_prompt(rows[-1], message.strip())
+            ]
+            self._compacted = []
             self._bot_turn = is_bot_author(
                 kwargs.get("author_id"), kwargs.get("author_is_bot", False)
             )
@@ -426,6 +457,21 @@ class HonchoMemoryProvider(MemoryProvider):
                 else (value, self._generation)
             )
 
+    def on_pre_compress(self, messages: list[dict[str, object]]) -> str:
+        """Keep the replies, because a long turn can lose its prompt before it is written."""
+        rows: list[dict[str, object]] = [
+            {
+                "role": row.get("role"),
+                "content": "" if row.get("role") == "tool" else _row_text(row),
+                "tool_calls": bool(row.get("tool_calls")),
+                "_compressed_summary": row.get("_compressed_summary"),
+            }
+            for row in messages
+        ]
+        with self._lock:
+            self._compacted.append(rows)
+        return ""
+
     def on_session_switch(
         self,
         new_session_id: str,
@@ -448,6 +494,8 @@ class HonchoMemoryProvider(MemoryProvider):
             self._history = ()
             self._retrieval = None
             self._query = ""
+            if kwargs.get("reason") != "compression":
+                self._compacted_before_turn, self._compacted = [], []
             if reset:
                 self._author = None
                 self._watch_turn = False
@@ -920,11 +968,13 @@ class HonchoMemoryProvider(MemoryProvider):
                 else self._bot_turn
             )
             op = replace(self._snapshot(session_id=session_id), author=author)
+            compacted = [*self._compacted_before_turn, *self._compacted]
+            self._compacted_before_turn, self._compacted = [], []
         try:
             # Without author peers, the only peer for the prompt is the user's.
             if bot_turn and not op.config.author_peers:
                 return
-            self._sync(op, user_content, assistant_content, messages)
+            self._sync(op, user_content, assistant_content, messages, compacted)
         finally:
             self._release()
 
@@ -934,6 +984,7 @@ class HonchoMemoryProvider(MemoryProvider):
         user_content: str,
         assistant_content: str,
         messages: list[dict[str, object]] | None,
+        compacted: list[list[dict[str, object]]],
     ) -> None:
         if (
             not op.identity.primary
@@ -1018,7 +1069,20 @@ class HonchoMemoryProvider(MemoryProvider):
         # All conversations of a profile share one Honcho session, and Honcho reads a message
         # together with the one stored before it. Without this copy, that is often a reply
         # from another conversation, and "yes" becomes a decision about that one.
-        answered = answered_reply(messages or [], user_content) or _NO_ANSWERED_REPLY
+        # The oldest transcript comes first, because compaction can change what precedes a prompt.
+        unfinished = list(messages or [])
+        if unfinished and unfinished[-1].get("role") == "assistant":
+            unfinished.pop()
+        answered = next(
+            filter(
+                None,
+                (
+                    answered_reply(rows, user_content)
+                    for rows in [*compacted, unfinished]
+                ),
+            ),
+            _NO_ANSWERED_REPLY,
+        )
         answered_row = MessageCreateParams(
             peer_id=op.identity.ai,
             # Honcho reads one message back, and a question is usually at the end.

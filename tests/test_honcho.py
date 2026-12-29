@@ -833,6 +833,7 @@ def complete_turn(
     "Y",
     "[IMPORTANT: Background process proc_1 completed.]\n\n[User message]\nY",
     [{"type": "image_url", "image_url": {"url": "file:///a.png"}}, {"type": "text", "text": "Y"}],
+    "Y\n\n[Image attached at: /tmp/a.png]\nA screenshot of a settings page.",
 ])
 def test_answer_is_saved_after_the_reply_it_answers(
     installed: tuple[Agent, Wire], prompt: object,
@@ -871,6 +872,89 @@ def test_answer_is_saved_after_the_reply_it_answers(
     assert "does not answer any message above" in note["content"]
     assert note["metadata"] == {"conversation_id": "conversation", "answered_reply": True}
     assert [row["content"] for row in turn] == ["Test both fixes.", "complete answer"]
+
+
+@pytest.mark.parametrize("before_turn_start", [False, True])
+@pytest.mark.parametrize("answered_before", [False, True])
+@pytest.mark.parametrize("prompt", [
+    "Y",
+    [
+        {"type": "text", "text": "[Discord message ID: 1]\n\nY\n\n[Image attached at: /tmp/a.png]"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        {"type": "text", "text": "<memory-context>\nY\n</memory-context>"},
+    ],
+])
+def test_answer_is_paired_when_its_turn_was_compacted(
+    installed: tuple[Agent, Wire], prompt: object, answered_before: bool, before_turn_start: bool,
+) -> None:
+    agent, wire = installed
+    manager = agent._memory_manager
+    assert manager is not None
+    proposal = "Both fixes work. Shall I post them?"
+    history: list[dict[str, object]] = [
+        {"role": "assistant", "content": "Shall I test both fixes?"},
+        {"role": "user", "content": "Y" if answered_before else "Test both fixes."},
+        {"role": "assistant", "content": proposal},
+        {"role": "user", "content": prompt},
+    ]
+    tool_round: list[dict[str, object]] = [
+        {"role": "assistant", "content": "Posting both.", "tool_calls": [{"id": "1"}]},
+        {"role": "tool", "content": "posted"},
+    ]
+    summary: dict[str, object] = {"role": "user", "content": "[Summary of the earlier chat]"}
+    if before_turn_start:
+        manager.on_pre_compress(history)
+        manager.on_turn_start(2, "Y")
+    else:
+        manager.on_turn_start(2, "Y")
+        manager.on_pre_compress([*history, *tool_round])
+    # Later in the same turn, only the summary and an older reply are left.
+    remaining = [summary, {"role": "assistant", "content": "An older reply."}, history[-1], *tool_round]
+    manager.on_pre_compress(remaining)
+
+    (write,) = complete_turn(agent, wire, "Y", [summary, {"role": "assistant", "content": "complete answer"}])
+
+    assert isinstance(write, dict)
+    assert [row["content"] for row in write["messages"]] == [proposal, "Y", "complete answer"]
+
+
+def test_stopped_turn_does_not_pair_the_next_answer(installed: tuple[Agent, Wire]) -> None:
+    agent, wire = installed
+    manager = agent._memory_manager
+    assert manager is not None
+    history: list[dict[str, object]] = [
+        {"role": "assistant", "content": "Shall I post both fixes?"},
+        {"role": "user", "content": "Y"},
+    ]
+    manager.on_pre_compress(history)
+    manager.on_turn_start(2, "Y")
+    manager.on_pre_compress([*history, {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]}])
+    # That turn was stopped, so nothing was written.
+    manager.on_turn_start(3, "Y")
+    (write,) = complete_turn(agent, wire, "Y", [
+        {"role": "assistant", "content": "Shall I close it?"},
+        {"role": "user", "content": "Y"},
+        {"role": "assistant", "content": "complete answer"},
+    ])
+    assert isinstance(write, dict)
+    assert write["messages"][0]["content"] == "Shall I close it?"
+
+
+@pytest.mark.parametrize("remaining", [
+    [{"role": "user", "content": "Y"}, {"role": "assistant", "content": "An earlier reply."}],
+    [{"role": "assistant", "content": "[Summary]", "_compressed_summary": True}, {"role": "user", "content": "Y"}],
+])
+def test_unknown_reply_is_not_guessed(
+    installed: tuple[Agent, Wire], remaining: list[dict[str, object]],
+) -> None:
+    agent, wire = installed
+    (write,) = complete_turn(agent, wire, "Y", [
+        {"role": "assistant", "content": "Shall I test both fixes?"},
+        *remaining,
+        {"role": "assistant", "content": "complete answer"},
+    ])
+    assert isinstance(write, dict)
+    assert "does not answer any message above" in write["messages"][0]["content"]
 
 
 def test_long_answered_reply_keeps_its_end(installed: tuple[Agent, Wire]) -> None:
