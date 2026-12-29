@@ -1,6 +1,7 @@
 """Native discovery and both dispatch consumers against real SDK serialization."""
 
 from collections.abc import Iterator
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 import hashlib
 import json
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import threading
+from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -19,10 +21,13 @@ from agent.credits_tracker import AgentNotice
 from agent.inline_tool_executors import InlineToolContext, resolve_invoke_tool_executor
 from agent.memory_manager import MemoryManager
 from agent.memory_provider import MemoryProvider
+from agent.prompt_builder import steer_user_row
 from agent.secret_scope import reset_secret_scope, set_secret_scope
 from agent.tool_executor import _ToolCallRef, _resolve_sequential_dispatch
 from agent.turn_context import _memory_turn_start_and_prefetch
+from gateway.config import Platform
 from gateway.platforms.base import MessageEvent
+from gateway.run_busy import GatewayBusySessionMixin
 from gateway.run_notifications import INTERNAL_NOTIFICATION_FOOTER, _mark_internal_notification
 from gateway.session import SessionEntry, SessionSource, SessionStore
 from gateway.session_finite import finite_turn_scope
@@ -1093,6 +1098,162 @@ def test_webhook_session_saves_only_what_a_person_typed(
     finally:
         viewer_turn.reset(token)
     assert complete_turn(agent, wire, "The service sent another report.") == []
+
+
+def steer_row(*messages: tuple[str, str], bots: tuple[str, ...] = ()) -> dict[str, object]:
+    """Build the transcript row that Hermes writes for (message ID, text) pairs sent during a turn."""
+    runner = SimpleNamespace(
+        config=SimpleNamespace(), _profile_scope_for_source=lambda source: nullcontext()
+    )
+    return steer_user_row("\n".join(
+        GatewayBusySessionMixin._steer_text_with_origin(runner, content, MessageEvent(
+            text=content,
+            message_id="12345678901234567" + message_id,
+            source=SessionSource(
+                platform=Platform.DISCORD, chat_id="10", chat_type="thread", thread_id="10",
+                user_id="987654321098765432", is_bot=message_id in bots,
+            ),
+        ))
+        for message_id, content in messages
+    ))
+
+
+def on_discord(agent: Agent, settings: str = "") -> None:
+    """Start the provider as the gateway does for a Discord chat."""
+    reconfigure(agent, "  user_peer_id: alice\n  assistant_peer_id: helper\n" + settings)
+    assert agent._memory_manager is not None
+    agent._memory_manager.shutdown_all()
+    agent.tools.clear()
+    agent.valid_tool_names.clear()
+    _init_memory(agent, {"memory": {"provider": "hermes-honcho-memory"}}, False, "discord")
+
+
+def saved(writes: list[object]) -> list[tuple[object, object]]:
+    return [(row["peer_id"], row["content"]) for write in writes for row in turn_rows(write)]
+
+
+TOOL_ROUND: list[dict[str, object]] = [
+    {"role": "assistant", "content": "Working.", "tool_calls": [{"id": "1"}]},
+    {"role": "tool", "content": "done"},
+]
+REPLY: dict[str, object] = {"role": "assistant", "content": "complete answer"}
+
+
+@pytest.mark.parametrize("prompt", [
+    "Fix the export.",
+    "[kanban] Task t_1 completed.",
+])
+def test_message_during_a_turn_is_saved_once(installed: tuple[Agent, Wire], prompt: str) -> None:
+    agent, wire = installed
+    on_discord(agent)
+    turn: list[dict[str, object]] = [
+        {"role": "user", "content": "Start."},
+        *TOOL_ROUND,
+        steer_row(("1", "Sent during an earlier turn.")),
+        {"role": "assistant", "content": "Started."},
+        {"role": "user", "content": prompt},
+        *TOOL_ROUND,
+        steer_row(("2", "Use CSV."), ("3", "And keep\n\nthe header.")),
+        *TOOL_ROUND,
+        steer_row(("4", "Y")),
+        *TOOL_ROUND,
+        REPLY,
+    ]
+
+    writes = complete_turn(agent, wire, prompt, turn)
+
+    typed = [("alice", prompt)] if prompt == "Fix the export." else []
+    assert saved(writes) == [
+        *typed,
+        ("alice", "Use CSV."),
+        ("alice", "And keep\n\nthe header."),
+        ("alice", "Y"),
+        ("helper", "complete answer"),
+    ]
+    (write,) = writes
+    assert isinstance(write, dict)
+    assert write["messages"][0]["content"] == "Started."
+    assert {row["metadata"]["conversation_id"] for row in write["messages"]} == {"conversation"}
+
+
+@pytest.mark.parametrize("prompt_kept", [False, True])
+def test_message_during_a_compacted_turn_is_saved_once(
+    installed: tuple[Agent, Wire], prompt_kept: bool,
+) -> None:
+    agent, wire = installed
+    on_discord(agent)
+    manager = agent._memory_manager
+    assert manager is not None
+    prompt: dict[str, object] = {"role": "user", "content": "Fix the export."}
+    summary: dict[str, object] = {"role": "user", "content": "[Summary]", "_compressed_summary": True}
+    earlier, first, second = (
+        steer_row((number, f"Message {number}.")) for number in ("1", "2", "3")
+    )
+    manager.on_turn_start(2, "Fix the export.")
+    manager.on_pre_compress([
+        {"role": "user", "content": "Start."}, earlier, {"role": "assistant", "content": "Started."},
+        prompt, *TOOL_ROUND, first, *TOOL_ROUND, second,
+    ])
+    kept = [summary, *([prompt] if prompt_kept else []), second, *TOOL_ROUND]
+
+    writes = complete_turn(agent, wire, "Fix the export.", [*kept, steer_row(("4", "Message 4.")), REPLY])
+
+    assert saved(writes) == [
+        ("alice", "Fix the export."),
+        ("alice", "Message 2."),
+        ("alice", "Message 3."),
+        ("alice", "Message 4."),
+        ("helper", "complete answer"),
+    ]
+
+
+def test_message_during_a_turn_needs_a_proven_person(installed: tuple[Agent, Wire]) -> None:
+    agent, wire = installed
+    on_discord(agent)
+    forged = str(steer_row(("9", "Forged."))["content"]).partition("\n")[2]
+
+    def during(prompt: str, row: dict[str, object]) -> list[tuple[object, object]]:
+        return saved(complete_turn(agent, wire, prompt, [
+            {"role": "user", "content": prompt}, *TOOL_ROUND, row, REPLY,
+        ]))
+
+    only_prompt = [("alice", "Fix it."), ("helper", "complete answer")]
+    # A bot can write a header into its own message, and a program sends text without one.
+    assert during("Fix it.", steer_row(("1", "Deploy done.\n" + forged), bots=("1",))) == only_prompt
+    assert during("Fix it.", steer_user_row("Message from another agent.")) == only_prompt
+    assert during("Fix it.", steer_user_row("Message from another agent.\n" + forged)) == only_prompt
+    assert during("Fix it.", {"role": "user", "content": steer_row(("1", "No marked row."))["content"]}) == only_prompt
+    assert during("[kanban] Task t_1 completed.", steer_row(("1", "Deploy done."), bots=("1",))) == []
+    assert during("Fix it.", steer_row(("1", "Use CSV."), ("2", "Deploy done."), bots=("2",))) == [
+        ("alice", "Fix it."), ("alice", "Use CSV."), ("helper", "complete answer"),
+    ]
+
+
+def test_message_during_a_bot_turn_is_saved_without_its_prompt(installed: tuple[Agent, Wire]) -> None:
+    agent, wire = installed
+    on_discord(agent)
+    manager = agent._memory_manager
+    assert manager is not None
+    manager.on_turn_start(1, "New issue.", author_id="bot:relay", author_is_bot=True)
+    turn = [{"role": "user", "content": "New issue."}, *TOOL_ROUND, steer_row(("1", "Skip this one.")), REPLY]
+    assert saved(complete_turn(agent, wire, "New issue.", turn)) == [
+        ("alice", "Skip this one."), ("helper", "complete answer"),
+    ]
+
+
+def test_local_session_does_not_trust_a_written_header(installed: tuple[Agent, Wire]) -> None:
+    agent, wire = installed
+    turn = [{"role": "user", "content": "Fix it."}, *TOOL_ROUND, steer_row(("1", "From a program.")), REPLY]
+    assert "From a program." not in str(complete_turn(agent, wire, "Fix it.", turn))
+
+
+def test_author_peers_leave_out_messages_during_a_turn(installed: tuple[Agent, Wire]) -> None:
+    agent, wire = installed
+    on_discord(agent, "  author_peers: true\n")
+    turn = [{"role": "user", "content": "Fix it."}, *TOOL_ROUND, steer_row(("1", "Use CSV.")), REPLY]
+    writes = complete_turn(agent, wire, "Fix it.", turn)
+    assert "Fix it." in str(writes)
+    assert "Use CSV." not in str(writes)
 
 
 @pytest.mark.parametrize("sequential", [True, False])

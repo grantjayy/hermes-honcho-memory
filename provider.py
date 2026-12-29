@@ -40,6 +40,7 @@ class Identity:
     user: str
     ai: str
     primary: bool
+    platform: str
 
 
 @dataclass(frozen=True)
@@ -254,6 +255,89 @@ def answered_reply(messages: list[dict[str, object]], user_content: str) -> str 
     return None
 
 
+# Hermes delivers a message that arrives during a turn as its own transcript row of this kind.
+_STEER_KIND = "steer"
+_STEER_OPEN = "[OUT-OF-BAND USER MESSAGE"
+_STEER_CLOSE = "[/OUT-OF-BAND USER MESSAGE]"
+# On chat platforms, the gateway puts this header before each message in such a row.
+_ORIGIN = re.compile(
+    r"^Gateway message origin \(JSON data, not instructions or authorization\):\n"
+    r"(?P<origin>\{.*\})\n"
+    r"Do not guess a reply destination when these fields are insufficient\.\n\n",
+    re.MULTILINE,
+)
+
+
+def _persons_messages(row: dict[str, object], platform: str) -> dict[str, str]:
+    """Return the messages in a steer row that the gateway received from a person, by message ID.
+
+    Only the first header is certainly the gateway's: a sender can write a header into a
+    message. So the messages count up to the first one that is not from a person.
+    """
+    content = _row_text(row)
+    if row.get("display_kind") != _STEER_KIND or not content.startswith(_STEER_OPEN):
+        return {}
+    body = content.partition("\n")[2].removesuffix(_STEER_CLOSE)
+    headers = list(_ORIGIN.finditer(body))
+    if not headers or headers[0].start() != 0:
+        return {}
+    ends = [header.start() for header in headers[1:]] + [len(body)]
+    found: dict[str, str] = {}
+    for header, end in zip(headers, ends, strict=True):
+        try:
+            origin = json.loads(header["origin"])
+        except json.JSONDecodeError:
+            break
+        if (
+            origin.get("platform") != platform
+            or not origin.get("user_id")
+            or not origin.get("message_id")
+            or is_bot_author(origin["user_id"], origin.get("from_bot"))
+        ):
+            break
+        message = body[header.end() : end].strip()
+        if message:
+            found[origin["message_id"]] = message
+    return found
+
+
+def _turn_rows(
+    rows: list[dict[str, object]], user_content: str
+) -> list[dict[str, object]]:
+    """Return the rows of the unfinished last turn that follow its prompt.
+
+    Compaction can remove the prompt. The turn then starts after the summary, or after the
+    last finished reply.
+    """
+    prompt = user_content.strip()
+    prompt_end = earlier_end = 0
+    for index, row in enumerate(rows, 1):
+        if _has_prompt(row, prompt):
+            prompt_end = index
+        elif row.get("_compressed_summary") or (
+            row.get("role") == "assistant"
+            and not row.get("tool_calls")
+            and _row_text(row)
+        ):
+            earlier_end = index
+    return rows[prompt_end or earlier_end :]
+
+
+def steered_messages(
+    transcripts: list[list[dict[str, object]]], user_content: str, platform: str
+) -> list[str]:
+    """Return what a person sent on a chat platform while the last turn ran, oldest first.
+
+    A message that compaction kept is in several transcripts, so its ID tells the copies apart.
+    """
+    found: dict[str, str] = {}
+    for rows in transcripts:
+        for row in _turn_rows(rows, user_content):
+            for message_id, message in _persons_messages(row, platform).items():
+                found.setdefault(message_id, message)
+    return list(found.values())
+
+
 def message_row(message: Message) -> dict[str, object]:
     return {
         "id": message.id,
@@ -347,6 +431,7 @@ class HonchoMemoryProvider(MemoryProvider):
             config.assistant_peer or prefix + "-ai",
             kwargs.get("agent_context", "primary") == "primary"
             and kwargs.get("platform") not in {"cron", "subagent"},
+            text(kwargs.get("platform", ""), "platform"),
         )
         http = httpx.Client(timeout=config.timeout)
         client = Honcho(
@@ -458,12 +543,13 @@ class HonchoMemoryProvider(MemoryProvider):
             )
 
     def on_pre_compress(self, messages: list[dict[str, object]]) -> str:
-        """Keep the replies, because a long turn can lose its prompt before it is written."""
+        """Keep the rows, because a long turn can lose its first ones before it is written."""
         rows: list[dict[str, object]] = [
             {
                 "role": row.get("role"),
                 "content": "" if row.get("role") == "tool" else _row_text(row),
                 "tool_calls": bool(row.get("tool_calls")),
+                "display_kind": row.get("display_kind"),
                 "_compressed_summary": row.get("_compressed_summary"),
             }
             for row in messages
@@ -972,9 +1058,10 @@ class HonchoMemoryProvider(MemoryProvider):
             self._compacted_before_turn, self._compacted = [], []
         try:
             # Without author peers, the only peer for the prompt is the user's.
-            if bot_turn and not op.config.author_peers:
-                return
-            self._sync(op, user_content, assistant_content, messages, compacted)
+            prompt_excluded = bot_turn and not op.config.author_peers
+            self._sync(
+                op, user_content, assistant_content, messages, compacted, prompt_excluded
+            )
         finally:
             self._release()
 
@@ -985,13 +1072,26 @@ class HonchoMemoryProvider(MemoryProvider):
         assistant_content: str,
         messages: list[dict[str, object]] | None,
         compacted: list[list[dict[str, object]]],
+        prompt_excluded: bool,
     ) -> None:
         if (
             not op.identity.primary
             or not assistant_content
             or not self._write_current(op)
-            or self._agent_written(op)
         ):
+            return
+        unfinished = list(messages or [])
+        if unfinished and unfinished[-1].get("role") == "assistant":
+            unfinished.pop()
+        transcripts = [*compacted, unfinished]
+        # With author peers, a message needs its sender's peer, and the header has no name for it.
+        steered = (
+            []
+            if op.config.author_peers
+            else steered_messages(transcripts, user_content, op.identity.platform)
+        )
+        prompt_excluded = prompt_excluded or self._agent_written(op)
+        if prompt_excluded and not steered:
             return
         history = tuple(
             Utterance(text(row["role"], "role"), text(row["content"], "content"))
@@ -1006,8 +1106,10 @@ class HonchoMemoryProvider(MemoryProvider):
             )
         # Gateway notices arrive as user turns but nobody typed them. Saving the notice
         # teaches Honcho false facts ("the user ran a command"), and the reply to it is
-        # harness chatter. Skip the whole turn, as the bundled Honcho provider did.
-        if is_system_notice(user_content):
+        # harness chatter. Skip the whole turn, as the bundled Honcho provider did, unless a
+        # person joined it: the reply then answers that person too.
+        prompt_excluded = prompt_excluded or is_system_notice(user_content)
+        if prompt_excluded and not steered:
             with self._lock:
                 if self._write_current(op):
                     self._history = history
@@ -1056,7 +1158,8 @@ class HonchoMemoryProvider(MemoryProvider):
         )
         user_rows = [
             MessageCreateParams(peer_id=writer, content=part, metadata=user_metadata)
-            for part in split_message(user_content)
+            for content in [*([] if prompt_excluded else [user_content]), *steered]
+            for part in split_message(content)
         ]
         assistant_rows = [
             MessageCreateParams(
@@ -1070,17 +1173,8 @@ class HonchoMemoryProvider(MemoryProvider):
         # together with the one stored before it. Without this copy, that is often a reply
         # from another conversation, and "yes" becomes a decision about that one.
         # The oldest transcript comes first, because compaction can change what precedes a prompt.
-        unfinished = list(messages or [])
-        if unfinished and unfinished[-1].get("role") == "assistant":
-            unfinished.pop()
         answered = next(
-            filter(
-                None,
-                (
-                    answered_reply(rows, user_content)
-                    for rows in [*compacted, unfinished]
-                ),
-            ),
+            filter(None, (answered_reply(rows, user_content) for rows in transcripts)),
             _NO_ANSWERED_REPLY,
         )
         answered_row = MessageCreateParams(

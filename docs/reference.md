@@ -39,6 +39,11 @@ In a session with the source `webhook`, only prompts that a chat client submits 
 A turn whose author Hermes marks as a bot writes nothing, unless author peers are enabled. A program that sends its own text to a person's session through `prompt.submit` sets that mark with `turn_author: {"id": "bot:<name>", "name": "<name>", "is_bot": true}`. Hermes then also keeps the text apart from messages that a person queued beside it.
 During an event watch wake and in every turn that saves nothing for these reasons, the card and conclusion tools refuse to write, because nobody typed the prompt.
 
+A message that a person sends on a chat platform while a turn runs is saved with that turn, after the prompt and before the reply. The gateway names the sender in the transcript row, so a message from a bot is not saved. When the prompt itself is not saved, for example a gateway notice, the person's message and the reply still are. Three kinds of these messages are not saved yet:
+- A message sent from an app into a local session. Hermes does not record who sent it, so it could come from a program.
+- A message in a profile with author peers. The row has the sender's ID but no name for the peer.
+- A message that interrupts the model's reply, when `display.busy_input_mode` is `interrupt`.
+
 With author peers enabled, each human sender gets a separate peer. The sender identity is captured before queuing a write.
 The assistant does not invite Honcho to extract facts about itself. A failed bot join refuses the write.
 Session switches, resets, and shutdown invalidate pending work. The provider cannot retract a request it already sent.
